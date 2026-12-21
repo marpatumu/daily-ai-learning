@@ -45,6 +45,7 @@ INLINE_CODE_RE = re.compile(r"`[^`]+`")
 MD_LINK_TARGET_RE = re.compile(r"\]\(https?://[^)\s]+\)")
 COLON_SPACE_RE = re.compile(r"(?<=：)[ \t]+(?!https?://)")
 COLON_EMPH_SPACE_RE = re.compile(r"(?<=：)(\*{1,3})[ \t]+(?!https?://)")
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
 def _strip_json_fence(text: str) -> str:
@@ -110,6 +111,169 @@ def _retry_delay(attempt: int, base_backoff: float, retry_after: str | None = No
     return min(base_backoff * (2**attempt), 30.0)
 
 
+def resolve_review_config(
+    *,
+    translator_model: str,
+    translator_api_key: str,
+    translator_base_url: str,
+) -> dict[str, str]:
+    """Resolve reviewer provider: GEMINI_API_KEY (native Interactions API) -> REVIEW_API_KEY -> translator fallback."""
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if gemini_key:
+        model = (
+            os.environ.get("GEMINI_REVIEW_MODEL")
+            or os.environ.get("REVIEW_MODEL")
+            or "gemini-4-hydrogen"
+        ).strip()
+        base_url = (
+            os.environ.get("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1"
+        ).strip()
+        thinking = (os.environ.get("GEMINI_REVIEW_THINKING_LEVEL") or "medium").strip().lower()
+        if thinking not in {"low", "medium", "high", "xhigh"}:
+            thinking = "medium"
+        return {
+            "provider": "gemini_native",
+            "scope": "full_article",
+            "model": model,
+            "api_key": gemini_key,
+            "base_url": base_url,
+            "thinking_level": thinking,
+        }
+
+    review_key = (os.environ.get("REVIEW_API_KEY") or "").strip()
+    if review_key:
+        model = (os.environ.get("REVIEW_MODEL") or "gpt-4.1").strip()
+        base_url = (os.environ.get("REVIEW_BASE_URL") or "https://api.openai.com/v1").strip()
+        return {
+            "provider": "openai_compat",
+            "scope": "full_article",
+            "model": model,
+            "api_key": review_key,
+            "base_url": base_url,
+            "thinking_level": "",
+        }
+
+    return {
+        "provider": "same_as_translator",
+        "scope": "high_risk_only",
+        "model": translator_model,
+        "api_key": translator_api_key,
+        "base_url": translator_base_url,
+        "thinking_level": "",
+    }
+
+
+def _extract_gemini_interaction_text(data: dict[str, Any]) -> str:
+    """Extract trailing model_output text from a Gemini Interactions API REST response."""
+    steps = data.get("steps")
+    if isinstance(steps, list) and steps:
+        trailing_parts: list[str] = []
+        for step in reversed(steps):
+            if not isinstance(step, dict):
+                continue
+            if step.get("type") != "model_output":
+                if trailing_parts:
+                    break
+                continue
+            step_texts: list[str] = []
+            for item in step.get("content") or []:
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                    step_texts.append(item["text"])
+            if step_texts:
+                trailing_parts.append("".join(step_texts))
+        if trailing_parts:
+            return "".join(reversed(trailing_parts)).strip()
+
+    # Fallback compatibility if an endpoint returns top-level outputs
+    outputs = data.get("outputs")
+    if isinstance(outputs, list):
+        parts = [
+            item["text"]
+            for item in outputs
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+        ]
+        if parts:
+            return "".join(parts).strip()
+
+    return ""
+
+
+def _gemini_interactions_json(
+    *,
+    system_instruction: str,
+    user_input: str,
+    response_schema: dict[str, Any],
+    model: str,
+    api_key: str,
+    base_url: str = "https://generativelanguage.googleapis.com/v1",
+    thinking_level: str = "medium",
+    timeout: int = 240,
+    max_retries: int = 3,
+    base_backoff: float = 2.0,
+) -> dict[str, Any]:
+    """Call native Gemini Interactions REST API (POST /v1/interactions) with strict JSON schema output."""
+    url = base_url.rstrip("/") + "/interactions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "input": user_input,
+        "system_instruction": system_instruction,
+        "store": False,
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": response_schema,
+        },
+    }
+    if thinking_level:
+        payload["generation_config"] = {"thinking_level": thinking_level}
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last_exc: Exception | None = None
+
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers={
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json",
+                "User-Agent": "daily-ai-learning/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"Gemini API response envelope is not a JSON object: {type(data).__name__}")
+            content = _extract_gemini_interaction_text(data)
+            if not content:
+                raise ValueError("Gemini Interactions API returned empty text content")
+            parsed = json.loads(_strip_json_fence(content))
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Gemini API content is not a JSON object: {type(parsed).__name__}")
+            return parsed
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", "replace")[:280]
+            except Exception:
+                err_body = ""
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < max_retries:
+                ra = exc.headers.get("Retry-After") if exc.headers else None
+                time.sleep(_retry_delay(attempt, base_backoff, ra))
+                last_exc = RuntimeError(f"Gemini API HTTP {exc.code}: {err_body}")
+                continue
+            raise RuntimeError(f"Gemini API HTTP {exc.code}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, ValueError, TypeError) as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                time.sleep(_retry_delay(attempt, base_backoff))
+                continue
+            raise RuntimeError(f"Gemini API request failed: {exc}") from exc
+
+    raise RuntimeError(f"Gemini API request exhausted retries: {last_exc}")
+
+
 def _openai_json(
     messages: list[dict[str, str]],
     *,
@@ -122,13 +286,15 @@ def _openai_json(
     base_backoff: float = 1.5,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": temperature,
         "max_tokens": 8192,
         "response_format": {"type": "json_object"},
     }
+    # Gemini 3.6+ / Gemini 4 models deprecate sampling parameters (temperature/top_p/top_k)
+    if not (model.lower().startswith("gemini-") or "generativelanguage.googleapis.com" in base_url.lower()):
+        payload["temperature"] = temperature
     body_bytes = json.dumps(payload).encode("utf-8")
     last_exc: Exception | None = None
 
@@ -395,6 +561,247 @@ def _select_high_risk_blocks(
     return selected
 
 
+FULL_REVIEW_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "revised_title_zh": {"type": ["string", "null"]},
+        "title_note": {"type": "string"},
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "issue": {"type": "string"},
+                    "revised_text_zh": {"type": "string"},
+                },
+                "required": ["id", "issue", "revised_text_zh"],
+            },
+        },
+        "caption_fixes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "issue": {"type": "string"},
+                    "revised_caption_zh": {"type": "string"},
+                },
+                "required": ["id", "issue", "revised_caption_zh"],
+            },
+        },
+    },
+    "required": ["issues", "caption_fixes"],
+}
+
+
+def _chunk_review_pairs(pairs: list[dict[str, str]], max_chars: int = 50000) -> list[list[dict[str, str]]]:
+    """Keep full article in a single editorial pass unless extraordinarily long."""
+    chunks: list[list[dict[str, str]]] = []
+    cur: list[dict[str, str]] = []
+    cur_len = 0
+    for item in pairs:
+        sz = len(item.get("en") or "") + len(item.get("zh") or "") + 80
+        if cur and cur_len + sz > max_chars:
+            chunks.append(cur)
+            cur = []
+            cur_len = 0
+        cur.append(item)
+        cur_len += sz
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _run_full_article_fluency_review(
+    source_doc: dict[str, Any],
+    dst: dict[str, Any],
+    merged_glossary: dict[str, str],
+    *,
+    article_dir: Path | None,
+    reviewer: dict[str, str],
+) -> dict[str, Any]:
+    """Full-article editorial & fluency review (DeepSeek draft -> Gemini / strong reviewer polish)."""
+    src_blocks = source_doc.get("blocks") or []
+    dst_blocks = dst.get("blocks") or []
+    dst_by_id = {b["id"]: b for b in dst_blocks}
+
+    text_pairs: list[dict[str, str]] = []
+    caption_pairs: list[dict[str, str]] = []
+    for sb, db in zip(src_blocks, dst_blocks):
+        if sb.get("type") == "image":
+            cap_en = str(sb.get("caption") or "").strip()
+            cap_zh = str(db.get("caption_zh") or "").strip()
+            if cap_en and cap_zh:
+                caption_pairs.append({"id": sb["id"], "caption_en": cap_en, "caption_zh": cap_zh})
+            continue
+        if sb.get("locked") or sb.get("type") in NON_TRANSLATABLE_BLOCK_TYPES:
+            continue
+        en_t = str(sb.get("text") or "").strip()
+        zh_t = str(db.get("text_zh") or "").strip()
+        if en_t and zh_t:
+            text_pairs.append({"id": sb["id"], "type": str(sb.get("type") or "p"), "en": en_t, "zh": zh_t})
+
+    if not text_pairs and not caption_pairs:
+        return {
+            "enabled": True,
+            "provider": reviewer["provider"],
+            "model": reviewer["model"],
+            "scope": "full_article",
+            "checked_blocks": 0,
+            "revisions_applied": 0,
+            "title_revised": False,
+            "captions_revised": 0,
+            "rejected_revisions": 0,
+            "notes": [],
+        }
+
+    editor_sys = (
+        "你是资深 AI 技术出版物中文主编。前方初译由 DeepSeek 完成，现在请你通读全篇英中对照稿，执行「终审润色与通顺度把关」：\n"
+        "1. 【通顺度与去翻译腔】重点抓出读起来拗口、词序欧化、长定语堆砌、英文习语直译、指代不清或语气割裂的句子，改写成地道、利落、有节奏的一线中文工程专栏表达。\n"
+        "2. 【标题与图注锤炼】检查主标题 `title_zh`、小标题 `h2`/`h3` 和配图图注 `caption_zh` 是否准确传神、简练上口。\n"
+        "3. 【全篇术语与风格统一】对照 `glossary` 与全篇上下文，确保同一术语前后译法一致；严禁在非首次出现处重复追加「（English Term）」英文括注；工程界习惯词保持地道（如 GitHub PR、Linear Issue、Webhook、Store、Worker）。\n"
+        "4. 【事实零偏差】顺带核验数值、百分比、否定逻辑与断言强弱，发现误翻立即纠正。\n"
+        "5. 【最小改写 & 格式红线】：\n"
+        "   - 已经自然准确的段落**不要改动**（不要放入 `issues`），只输出确实存在不通顺、翻译腔、术语漂移或语义偏差的块。\n"
+        "   - 严禁删减原文信息，严禁增添原文没有的观点。\n"
+        "   - 必须 100% 完整保留原块中的 `\\n\\n` 换行、独立加粗小标题 `**...**`、列表结构、粗斜体、行内代码 `` `...` `` 及全部 Markdown 超链接 `[译文](原URL)`（URL 一字不改）。\n"
+        "   - 中文全角冒号 `：` 后不加半角空格。\n"
+        "返回严格符合 Schema 的 JSON：`revised_title_zh`（无需改动时填 `null`）、`title_note`、`issues`、`caption_fixes`。"
+    )
+
+    chunks = _chunk_review_pairs(text_pairs, max_chars=50000) or [[]]
+    applied_notes: list[dict[str, str]] = []
+    title_revised = False
+    captions_revised = 0
+    rejected_revisions = 0
+
+    for idx, chunk in enumerate(chunks):
+        user_payload: dict[str, Any] = {
+            "article_title_en": str((source_doc.get("meta") or {}).get("title") or ""),
+            "article_title_zh": str((dst.get("meta") or {}).get("title_zh") or ""),
+            "chunk_index": f"{idx + 1}/{len(chunks)}",
+            "glossary": merged_glossary,
+            "blocks": chunk,
+        }
+        if idx == 0 and caption_pairs:
+            user_payload["captions"] = caption_pairs
+
+        user_str = json.dumps(user_payload, ensure_ascii=False)
+        if reviewer["provider"] == "gemini_native":
+            res = _gemini_interactions_json(
+                system_instruction=editor_sys,
+                user_input=user_str,
+                response_schema=FULL_REVIEW_JSON_SCHEMA,
+                model=reviewer["model"],
+                api_key=reviewer["api_key"],
+                base_url=reviewer["base_url"],
+                thinking_level=reviewer.get("thinking_level") or "medium",
+            )
+        else:
+            res = _openai_json(
+                [
+                    {"role": "system", "content": editor_sys},
+                    {"role": "user", "content": user_str},
+                ],
+                model=reviewer["model"],
+                api_key=reviewer["api_key"],
+                base_url=reviewer["base_url"],
+                temperature=0.15,
+            )
+
+        # 1) Optional title polish (only on first chunk)
+        if idx == 0:
+            rev_title = res.get("revised_title_zh")
+            if isinstance(rev_title, str):
+                rev_title_clean = _polish_zh_punctuation(rev_title.strip())
+                old_title = str((dst.get("meta") or {}).get("title_zh") or "")
+                if rev_title_clean and rev_title_clean != old_title and CJK_CHAR_RE.search(rev_title_clean):
+                    dst["meta"]["title_zh"] = rev_title_clean
+                    if validate_translated_doc(source_doc, dst, article_dir=article_dir):
+                        dst["meta"]["title_zh"] = old_title
+                        rejected_revisions += 1
+                    else:
+                        title_revised = True
+                        applied_notes.append(
+                            {
+                                "id": "title_zh",
+                                "issue": str(res.get("title_note") or "标题润色")[:160],
+                            }
+                        )
+
+        # 2) Body block fluency & accuracy revisions with per-block rollback guard
+        chunk_ids = {item["id"] for item in chunk}
+        raw_issues = res.get("issues")
+        for item in raw_issues if isinstance(raw_issues, list) else []:
+            if not isinstance(item, dict):
+                continue
+            bid = str(item.get("id") or "").strip()
+            revised = _polish_zh_punctuation(str(item.get("revised_text_zh") or "").strip())
+            if not bid or not revised or bid not in chunk_ids or bid not in dst_by_id:
+                continue
+            target_block = dst_by_id[bid]
+            if target_block.get("locked") or target_block.get("type") in NON_TRANSLATABLE_BLOCK_TYPES:
+                continue
+            old_text = str(target_block.get("text_zh") or "")
+            if revised == old_text:
+                continue
+            target_block["text_zh"] = revised
+            if validate_translated_doc(source_doc, dst, article_dir=article_dir):
+                target_block["text_zh"] = old_text
+                rejected_revisions += 1
+            else:
+                applied_notes.append({"id": bid, "issue": str(item.get("issue") or "通顺度润色")[:160]})
+
+        # 3) Image caption revisions (first chunk)
+        if idx == 0:
+            cap_ids = {item["id"] for item in caption_pairs}
+            raw_caps = res.get("caption_fixes")
+            for item in raw_caps if isinstance(raw_caps, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                bid = str(item.get("id") or "").strip()
+                revised_cap = _polish_zh_punctuation(str(item.get("revised_caption_zh") or "").strip())
+                if not bid or not revised_cap or bid not in cap_ids or bid not in dst_by_id:
+                    continue
+                target_block = dst_by_id[bid]
+                if target_block.get("type") != "image":
+                    continue
+                old_cap = str(target_block.get("caption_zh") or "")
+                if revised_cap == old_cap:
+                    continue
+                target_block["caption_zh"] = revised_cap
+                if validate_translated_doc(source_doc, dst, article_dir=article_dir):
+                    target_block["caption_zh"] = old_cap
+                    rejected_revisions += 1
+                else:
+                    captions_revised += 1
+                    applied_notes.append(
+                        {"id": f"{bid}:caption", "issue": str(item.get("issue") or "图注润色")[:160]}
+                    )
+
+    block_revisions = sum(1 for n in applied_notes if n["id"] != "title_zh" and not n["id"].endswith(":caption"))
+    print(
+        f"[INFO] Editorial review ({reviewer['provider']} / {reviewer['model']}, scope=full_article): "
+        f"checked={len(text_pairs)} blocks + {len(caption_pairs)} captions, "
+        f"revised_blocks={block_revisions}, title_revised={title_revised}, "
+        f"captions_revised={captions_revised}, rejected={rejected_revisions}"
+    )
+    return {
+        "enabled": True,
+        "provider": reviewer["provider"],
+        "model": reviewer["model"],
+        "scope": "full_article",
+        "checked_blocks": len(text_pairs),
+        "checked_captions": len(caption_pairs),
+        "revisions_applied": len(applied_notes),
+        "title_revised": title_revised,
+        "captions_revised": captions_revised,
+        "rejected_revisions": rejected_revisions,
+        "notes": applied_notes,
+    }
+
+
 def _run_fast_semantic_review(
     source_doc: dict[str, Any],
     dst: dict[str, Any],
@@ -405,10 +812,32 @@ def _run_fast_semantic_review(
     api_key: str,
     base_url: str,
 ) -> dict[str, Any]:
-    """Run a fast single-pass audit on high-risk numbers, negations, assertions, terms, and literal traps."""
+    """Run review pass: full-article fluency polish when GEMINI_API_KEY/REVIEW_API_KEY is set, else fast high-risk audit."""
+    reviewer = resolve_review_config(
+        translator_model=model,
+        translator_api_key=api_key,
+        translator_base_url=base_url,
+    )
+    if reviewer["scope"] == "full_article":
+        return _run_full_article_fluency_review(
+            source_doc,
+            dst,
+            merged_glossary,
+            article_dir=article_dir,
+            reviewer=reviewer,
+        )
+
     risk_blocks = _select_high_risk_blocks(source_doc, dst)
     if not risk_blocks:
-        return {"enabled": True, "checked_blocks": 0, "revisions_applied": 0, "notes": []}
+        return {
+            "enabled": True,
+            "provider": reviewer["provider"],
+            "model": model,
+            "scope": "high_risk_only",
+            "checked_blocks": 0,
+            "revisions_applied": 0,
+            "notes": [],
+        }
 
     review_sys = (
         "你是极其严谨的 AI 技术译审专家。请对给定的高风险译文块执行快速精确性复核，重点核查：\n"
@@ -469,6 +898,9 @@ def _run_fast_semantic_review(
 
     return {
         "enabled": True,
+        "provider": reviewer["provider"],
+        "model": model,
+        "scope": "high_risk_only",
         "checked_blocks": len(risk_blocks),
         "revisions_applied": len(applied_notes),
         "notes": applied_notes,

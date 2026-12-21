@@ -17,7 +17,7 @@ from src.config import load_json_config
 from src.delivery.feishu import MAX_FEISHU_PDF_BYTES, _build_idempotency_key, push_edition_to_feishu
 from src.discovery import bestblogs
 from src.extraction.fxtwitter import _apply_draftjs_inline_formatting, estimate_word_count
-from src.pipeline import _interleave_candidates_by_origin, cmd_delivery_reset
+from src.pipeline import _interleave_candidates_by_origin, cmd_check_env, cmd_delivery_reset
 from src.ranking.scorer import _parse_bool, score_candidates_with_openai
 from src.rendering.build_html import _render_inline_markdown, _render_inline_styles_only, build_edition_html
 from src.rendering.qa_pdf import check_text_integrity
@@ -25,6 +25,7 @@ from src.storage.db import WorkflowDB, sanitize_error_for_ledger
 from src.translation.openai_translator import (
     _extract_annotated_terms,
     _polish_zh_punctuation,
+    resolve_review_config,
     translate_article_with_openai,
 )
 from src.translation.validator import validate_translated_doc
@@ -448,6 +449,175 @@ class TranslationAndHtmlRegressionTests(unittest.TestCase):
     def test_qa_accepts_kangxi_radicals(self) -> None:
         # Kangxi radicals \u2f00-\u2fdf sometimes emitted by Chromium Noto CJK ToUnicode maps
         self.assertEqual(check_text_integrity("⼀⼆正常中文排版"), [])
+
+
+class GeminiDualModelRelayTests(unittest.TestCase):
+    def test_gemini_native_full_article_fluency_review_and_per_block_rollback(self) -> None:
+        src = {
+            "meta": {
+                "title": "Building Durable Agents",
+                "author_name": "Alice",
+                "author_handle": "alice",
+                "url": "https://x.com/alice/status/777",
+                "source_type": "x_article",
+            },
+            "editorial": {"category": "engineering", "score": 91},
+            "blocks": [
+                {
+                    "id": "b0001",
+                    "type": "p",
+                    "text": "This architecture can take you a long way in production.",
+                    "plain_text": "This architecture can take you a long way in production.",
+                    "locked": False,
+                },
+                {
+                    "id": "b0002",
+                    "type": "p",
+                    "text": "Read the [spec](https://example.com/spec) before shipping.",
+                    "plain_text": "Read the spec before shipping.",
+                    "links": ["https://example.com/spec"],
+                    "locked": False,
+                },
+                {
+                    "id": "b0003",
+                    "type": "image",
+                    "local_path": "assets/arch.png",
+                    "caption": "Event loop retry timeline",
+                    "locked": True,
+                },
+            ],
+        }
+        glossary = load_json_config("glossary.json")
+        prefs = load_json_config("preferences.json")
+
+        gemini_requests: list[tuple[str, dict, dict]] = []
+
+        def fake_deepseek(messages, **_kwargs):
+            sys_msg = messages[0]["content"]
+            usr = messages[1]["content"]
+            if "图注" in sys_msg or '"captions"' in usr:
+                return {"captions": [{"id": "b0003", "caption_zh": "事件循环重试的时间线图"}]}
+            if "title_zh" in sys_msg:
+                return {"title_zh": "构建持久的智能体", "category": "engineering", "article_glossary": {}}
+            return {
+                "translations": [
+                    {"id": "b0001", "text_zh": "这个架构可以在生产中让你走得很远。"},
+                    {"id": "b0002", "text_zh": "上线前请先阅读[规范](https://example.com/spec)。"},
+                ]
+            }
+
+        def fake_gemini_urlopen(req, timeout=240):
+            body = json.loads(req.data.decode("utf-8"))
+            gemini_requests.append((req.full_url, dict(req.header_items()), body))
+            review_json = {
+                "revised_title_zh": "构建持久化智能体",
+                "title_note": "统一术语为持久化智能体",
+                "issues": [
+                    {
+                        "id": "b0001",
+                        "issue": "消除英文习语直译，改为地道中文表达",
+                        "revised_text_zh": "这套架构足以支撑绝大多数生产级场景。",
+                    },
+                    {
+                        "id": "b0002",
+                        "issue": "误删链接测试（应触发单块回滚）",
+                        "revised_text_zh": "上线前务必先看规范。",
+                    },
+                ],
+                "caption_fixes": [
+                    {
+                        "id": "b0003",
+                        "issue": "图注更精炼",
+                        "revised_caption_zh": "事件循环重试时间线",
+                    }
+                ],
+            }
+            resp_envelope = {
+                "id": "int_test_001",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": json.dumps(review_json, ensure_ascii=False)}],
+                    }
+                ],
+            }
+            return _FakeResp(json.dumps(resp_envelope, ensure_ascii=False))
+
+        env = {
+            "OPENAI_API_KEY": "sk-deepseek-mock",
+            "OPENAI_BASE_URL": "https://api.deepseek.com/v1",
+            "OPENAI_MODEL": "deepseek-chat",
+            "GEMINI_API_KEY": "AIza-mock-gemini-key",
+            "GEMINI_REVIEW_MODEL": "gemini-4-hydrogen",
+            "GEMINI_REVIEW_THINKING_LEVEL": "medium",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("src.translation.openai_translator._openai_json", side_effect=fake_deepseek),
+            mock.patch("src.translation.openai_translator.urllib.request.urlopen", side_effect=fake_gemini_urlopen),
+        ):
+            out = translate_article_with_openai(src, glossary, prefs)
+
+        # Verify native Gemini Interactions API contract
+        self.assertEqual(len(gemini_requests), 1)
+        url, headers, body = gemini_requests[0]
+        self.assertEqual(url, "https://generativelanguage.googleapis.com/v1/interactions")
+        self.assertEqual(headers.get("X-goog-api-key"), "AIza-mock-gemini-key")
+        self.assertEqual(body["model"], "gemini-4-hydrogen")
+        self.assertFalse(body["store"])
+        self.assertEqual(body["generation_config"], {"thinking_level": "medium"})
+        self.assertEqual(body["response_format"]["mime_type"], "application/json")
+        # MUST NOT send deprecated sampling parameters to Gemini 4
+        for forbidden in ("temperature", "top_p", "top_k"):
+            self.assertNotIn(forbidden, body)
+            self.assertNotIn(forbidden, body.get("generation_config") or {})
+
+        # Verify valid title, body, and caption revisions applied while broken-link block rolled back
+        self.assertEqual(out["meta"]["title_zh"], "构建持久化智能体")
+        self.assertEqual(out["blocks"][0]["text_zh"], "这套架构足以支撑绝大多数生产级场景。")
+        self.assertIn("https://example.com/spec", out["blocks"][1]["text_zh"])
+        self.assertEqual(out["blocks"][2]["caption_zh"], "事件循环重试时间线")
+        rev = out["semantic_review"]
+        self.assertEqual(rev["provider"], "gemini_native")
+        self.assertEqual(rev["model"], "gemini-4-hydrogen")
+        self.assertEqual(rev["scope"], "full_article")
+        self.assertTrue(rev["title_revised"])
+        self.assertEqual(rev["captions_revised"], 1)
+        self.assertEqual(rev["rejected_revisions"], 1)
+        self.assertEqual(validate_translated_doc(src, out), [])
+
+    def test_review_config_resolution_and_check_env_redacts_gemini_key(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "sk-mock-deepseek-123",
+                "OPENAI_BASE_URL": "https://api.deepseek.com/v1",
+                "OPENAI_MODEL": "deepseek-chat",
+                "GEMINI_API_KEY": "AIza-SECRET-DO-NOT-LEAK-999",
+                "GEMINI_REVIEW_MODEL": "gemini-4-hydrogen",
+                "REVIEW_API_KEY": "sk-review-secret-888",
+            },
+            clear=False,
+        ):
+            cfg = resolve_review_config(
+                translator_model="deepseek-chat",
+                translator_api_key="sk-mock-deepseek-123",
+                translator_base_url="https://api.deepseek.com/v1",
+            )
+            self.assertEqual(cfg["provider"], "gemini_native")
+            self.assertEqual(cfg["model"], "gemini-4-hydrogen")
+            self.assertEqual(cfg["scope"], "full_article")
+
+            buf = io.StringIO()
+            with mock.patch("src.config.load_dotenv"), redirect_stdout(buf):
+                rc = cmd_check_env(SimpleNamespace(strict=False))
+            self.assertEqual(rc, 0)
+            raw = buf.getvalue()
+            self.assertNotIn("AIza-SECRET-DO-NOT-LEAK-999", raw)
+            self.assertNotIn("sk-review-secret-888", raw)
+            report = json.loads(raw)
+            self.assertTrue(report["env"]["GEMINI_API_KEY"]["configured"])
+            self.assertIn("gemini_native (gemini-4-hydrogen, full_article)", report["modes"]["translation_reviewer_mode"])
 
 
 if __name__ == "__main__":

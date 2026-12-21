@@ -3,7 +3,7 @@
 - **当前阶段**：已正式上线 GitHub 云端（`marpatumu/daily-ai-learning`，`main` 分支）+ DeepSeek 生产模型跑通，并完成全量体检修复与云端安全运维加固。
 - **线上部署现状**：
   - **代码仓库**：GitHub `marpatumu/daily-ai-learning`（默认分支 `main`，本地生产副本 `D:\Codex\projects\daily-ai-learning\`）。
-  - **云端模型配置（Repository Variables）**：已接入 DeepSeek OpenAI 兼容接口（`OPENAI_BASE_URL=https://api.deepseek.com/v1`、`OPENAI_MODEL=deepseek-chat`、`OPENAI_SCREEN_MODEL=deepseek-chat`）。
+  - **云端模型配置（Repository Variables）**：已接入 DeepSeek OpenAI 兼容接口负责高性价比初译与初筛（`OPENAI_BASE_URL=https://api.deepseek.com/v1`、`OPENAI_MODEL=deepseek-chat`、`OPENAI_SCREEN_MODEL=deepseek-chat`），并原生支持 **Gemini 4 Hydrogen（`GEMINI_API_KEY` + Interactions API `POST /v1/interactions`）**作为全文通顺度与去翻译腔终审主编（未配 `GEMINI_API_KEY` 时自动安全回退至主翻译模型高风险块复核）。
   - **云端密钥（Repository Secrets）**：已配齐 4 个必填 Secret（`OPENAI_API_KEY`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_OPEN_ID`）；未配可选 `TWITTERAPI_IO_KEY` 时自动静默走免费 BestBlogs.dev RSS 发现源（工作流改为 `::notice::` 提示，无告警噪音）。
   - **已实测云端出刊**：首次云端 dry-run（Run `#50772481885`）端到端打通发现、DeepSeek 翻译、Ubuntu `Noto CJK SC` + Playwright Chromium PDF 渲染与 QA 门禁，且公开调试 Artifact（`daily-ai-dry-run-output`）已在安全体检后彻底清除（线上留存 0 个）。
 - **全量体检修复与加固成果**：

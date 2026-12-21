@@ -45,6 +45,9 @@ jobs:
         shell: bash
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          GEMINI_REVIEW_MODEL: ${{ secrets.GEMINI_REVIEW_MODEL || vars.GEMINI_REVIEW_MODEL || 'gemini-4-hydrogen' }}
           TWITTERAPI_IO_KEY: ${{ secrets.TWITTERAPI_IO_KEY }}
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
@@ -78,6 +81,14 @@ jobs:
             echo "::notice::未配置 TWITTERAPI_IO_KEY：本次将自动使用免费 BestBlogs.dev RSS 发现源（如需启用精选博主池与全网高赞 X Articles 搜索，可补充该 Secret）。"
           else
             echo "Discovery source: TwitterAPI.io (primary) + BestBlogs.dev RSS (supplement)"
+          fi
+
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            echo "Editorial fluency reviewer: Gemini native (${GEMINI_REVIEW_MODEL:-gemini-4-hydrogen}, full-article pass)"
+          elif [ -n "${REVIEW_API_KEY:-}" ]; then
+            echo "Editorial fluency reviewer: custom OpenAI-compatible reviewer (full-article pass)"
+          else
+            echo "::notice::未配置 GEMINI_API_KEY：本次译文终审将回退至主翻译模型高风险块复核（配置 GEMINI_API_KEY 后将自动启用 Gemini 全文通顺度润色）。"
           fi
 
           if [ -n "${INPUT_DATE:-}" ] && ! [[ "${INPUT_DATE}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
@@ -143,6 +154,12 @@ jobs:
           OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL || vars.OPENAI_BASE_URL || '' }}
           OPENAI_MODEL: ${{ secrets.OPENAI_MODEL || vars.OPENAI_MODEL || 'gpt-4.1' }}
           OPENAI_SCREEN_MODEL: ${{ secrets.OPENAI_SCREEN_MODEL || vars.OPENAI_SCREEN_MODEL || 'gpt-4.1-mini' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_REVIEW_MODEL: ${{ secrets.GEMINI_REVIEW_MODEL || vars.GEMINI_REVIEW_MODEL || 'gemini-4-hydrogen' }}
+          GEMINI_REVIEW_THINKING_LEVEL: ${{ vars.GEMINI_REVIEW_THINKING_LEVEL || 'medium' }}
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL || vars.REVIEW_BASE_URL || '' }}
+          REVIEW_MODEL: ${{ secrets.REVIEW_MODEL || vars.REVIEW_MODEL || '' }}
           TWITTERAPI_IO_KEY: ${{ secrets.TWITTERAPI_IO_KEY }}
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}

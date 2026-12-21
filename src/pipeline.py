@@ -44,7 +44,7 @@ from src.ranking.scorer import rule_prefilter, score_candidates_with_openai
 from src.rendering.build_html import build_edition_html
 from src.rendering.qa_pdf import run_pdf_qa
 from src.storage.db import WorkflowDB, compute_content_hash, normalize_url, utc_now_iso
-from src.translation.openai_translator import translate_article_with_openai
+from src.translation.openai_translator import resolve_review_config, translate_article_with_openai
 from src.translation.validator import validate_translated_doc
 
 ARTICLE_STUB_RE = re.compile(r"https?://(?:www\.)?(?:x|twitter)\.com/i/article/", re.I)
@@ -808,6 +808,8 @@ def cmd_check_env(args: argparse.Namespace) -> int:
     trans_cfg = prefs.get("translation") or {}
 
     has_openai = bool((os.environ.get("OPENAI_API_KEY") or "").strip())
+    has_gemini = bool((os.environ.get("GEMINI_API_KEY") or "").strip())
+    has_review_key = bool((os.environ.get("REVIEW_API_KEY") or "").strip())
     has_twitterapi = bool((os.environ.get("TWITTERAPI_IO_KEY") or "").strip())
     has_feishu_app_id = bool((os.environ.get("FEISHU_APP_ID") or "").strip())
     has_feishu_app_secret = bool((os.environ.get("FEISHU_APP_SECRET") or "").strip())
@@ -817,6 +819,14 @@ def cmd_check_env(args: argparse.Namespace) -> int:
     discovery_mode = "twitterapi_io+bestblogs" if has_twitterapi else "bestblogs_fallback"
     daily_max = int(prefs.get("daily_article_max", 1))
     edition_mode = "single_article_monograph" if daily_max == 1 else "multi_article_digest"
+    effective_openai_model = (os.environ.get("OPENAI_MODEL") or "gpt-4.1").strip()
+    effective_openai_base = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip()
+    reviewer_cfg = resolve_review_config(
+        translator_model=effective_openai_model,
+        translator_api_key="configured" if has_openai else "",
+        translator_base_url=effective_openai_base,
+    )
+    reviewer_mode = f"{reviewer_cfg['provider']} ({reviewer_cfg['model']}, {reviewer_cfg['scope']})"
 
     py_pkgs = {
         "pdfplumber": _check_python_package("pdfplumber", "pdfplumber"),
@@ -902,6 +912,20 @@ def cmd_check_env(args: argparse.Namespace) -> int:
                 "configured": bool((os.environ.get("OPENAI_SCREEN_MODEL") or "").strip()),
                 "effective": (os.environ.get("OPENAI_SCREEN_MODEL") or os.environ.get("OPENAI_MODEL") or "gpt-4.1-mini").strip(),
             },
+            "GEMINI_API_KEY": {
+                "configured": has_gemini,
+                "required": False,
+                "role": "full_article_fluency_reviewer",
+            },
+            "GEMINI_REVIEW_MODEL": {
+                "configured": bool((os.environ.get("GEMINI_REVIEW_MODEL") or "").strip()),
+                "effective": (os.environ.get("GEMINI_REVIEW_MODEL") or os.environ.get("REVIEW_MODEL") or "gemini-4-hydrogen").strip(),
+            },
+            "REVIEW_API_KEY": {
+                "configured": has_review_key,
+                "required": False,
+                "role": "optional_openai_compat_reviewer",
+            },
             "TWITTERAPI_IO_KEY": {
                 "configured": has_twitterapi,
                 "required": False,
@@ -918,6 +942,7 @@ def cmd_check_env(args: argparse.Namespace) -> int:
         "modes": {
             "edition_mode": edition_mode,
             "discovery_mode": discovery_mode,
+            "translation_reviewer_mode": reviewer_mode,
             "feishu_delivery_mode": feishu_mode,
         },
         "dependencies": {
