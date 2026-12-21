@@ -1,0 +1,4 @@
+pdfplumber>=0.11.0
+pypdf>=6.0.0
+pypdfium2>=5.0.0
+pillow>=10.0.0

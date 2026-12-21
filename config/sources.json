@@ -1,0 +1,73 @@
+{
+  "curated_authors": [
+    "karpathy",
+    "rasbt",
+    "lilianweng",
+    "eladgil",
+    "simonw",
+    "swyx",
+    "hamelhusain",
+    "eugeneyan",
+    "jxnlco",
+    "alexalbert__",
+    "AmandaAskell",
+    "emollick",
+    "bindureddy",
+    "DrJimFan",
+    "ylecun",
+    "jeffdean",
+    "sama",
+    "AnthropicAI",
+    "OpenAI",
+    "GoogleDeepMind",
+    "huggingface",
+    "vllm_project",
+    "ggerganov",
+    "latentspacepod",
+    "shreya_shankar",
+    "chipro",
+    "hwchase17",
+    "jerryjliu0",
+    "danielhanchen",
+    "tri_dao",
+    "addyosmani"
+  ],
+  "article_search_queries": [
+    "(AI OR LLM OR Agent OR reasoning OR harness) url:\"x.com/i/article\" min_faves:200 lang:en -is:retweet",
+    "(transformer OR inference OR RLVR OR evals OR architecture OR benchmark) url:\"x.com/i/article\" min_faves:120 lang:en -is:retweet",
+    "(AI OR Agent OR coding OR workflow OR open-source) (\"full guide\" OR \"deep dive\" OR \"architecture\" OR \"lessons learned\") min_faves:300 lang:en -is:retweet"
+  ],
+  "author_search_options": {
+    "min_faves": 80,
+    "lookback_hours": 36,
+    "max_candidates_per_run": 300
+  },
+  "bestblogs_supplement": {
+    "enabled": true,
+    "rss_urls": [
+      "https://www.bestblogs.dev/zh/feeds/rss?category=ai&type=twitter&minScore=85&timeFilter=3d",
+      "https://www.bestblogs.dev/en/feeds/rss?category=ai&type=twitter&minScore=85&timeFilter=3d"
+    ],
+    "unwrap_quotes": true,
+    "max_items": 25,
+    "fallback_max_items": 40
+  },
+  "follow_external_links": {
+    "enabled": true,
+    "allowed_domains": [
+      "github.com",
+      "arxiv.org",
+      "huggingface.co",
+      "anthropic.com",
+      "openai.com",
+      "deepmind.google",
+      "lilianweng.github.io",
+      "simonwillison.net",
+      "karpathy.bearblog.dev",
+      "magazine.sebastianraschka.com",
+      "substack.com",
+      "blog.eladgil.com",
+      "addyosmani.com"
+    ]
+  }
+}

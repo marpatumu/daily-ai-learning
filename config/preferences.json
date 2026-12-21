@@ -1,0 +1,29 @@
+{
+  "publication_name": "每日 AI 研读",
+  "timezone": "Asia/Shanghai",
+  "daily_article_min": 1,
+  "daily_article_max": 1,
+  "min_quality_score": 80,
+  "fallback_lookback_hours": 48,
+  "weekly_category_targets": {
+    "theory": 0.30,
+    "frontier": 0.30,
+    "engineering": 0.40
+  },
+  "translation": {
+    "mode": "zh_with_first_term_en",
+    "chunk_max_chars": 4500,
+    "semantic_review": true
+  },
+  "layout": {
+    "page_size": "A4",
+    "include_executive_brief": false,
+    "include_daily_review_questions": false,
+    "review_question_count": 0
+  },
+  "delivery": {
+    "channel": "feishu",
+    "send_empty_notice": true,
+    "send_error_alert": true
+  }
+}

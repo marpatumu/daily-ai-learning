@@ -1,0 +1,478 @@
+"""OpenAI API 3-step layout-preserving translator (glossary -> chunked blocks -> validation + semantic review)."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from src.translation.validator import validate_translated_doc
+
+VALID_CATEGORIES = {"theory", "frontier", "engineering"}
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+HIGH_RISK_NUMBER_RE = re.compile(
+    r"(?:\b\d+(?:[.,]\d+)?%|\$\d+(?:[.,]\d+)?|\b\d+(?:\.\d+)?[xX×]\b|\b\d{2,}\b|>=|<=|!=|==|"
+    r"\b(?:more than|less than|at least|at most|over|under|up to|double|triple|half)\b)",
+    re.I,
+)
+HIGH_RISK_NEGATION_ASSERT_RE = re.compile(
+    r"\b(?:not|never|no longer|cannot|can't|won't|don't|doesn't|isn't|aren't|without|unless|"
+    r"except|only if|must|always|rarely|nevertheless|however|false|myth|doesn't mean|not enough)\b",
+    re.I,
+)
+NUMERIC_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+
+
+def _retry_delay(attempt: int, base_backoff: float, retry_after: str | None = None) -> float:
+    if retry_after:
+        try:
+            val = float(retry_after.strip())
+            if val > 0:
+                return min(val, 30.0)
+        except ValueError:
+            pass
+    return min(base_backoff * (2**attempt), 30.0)
+
+
+def _openai_json(
+    messages: list[dict[str, str]],
+    *,
+    model: str,
+    api_key: str,
+    base_url: str,
+    temperature: float = 0.2,
+    timeout: int = 180,
+    max_retries: int = 3,
+    base_backoff: float = 1.5,
+) -> dict[str, Any]:
+    url = base_url.rstrip("/") + "/chat/completions"
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "response_format": {"type": "json_object"},
+    }
+    body_bytes = json.dumps(payload).encode("utf-8")
+    last_exc: Exception | None = None
+
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "daily-ai-learning/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            content = data["choices"][0]["message"]["content"]
+            return json.loads(content)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", "replace")[:280]
+            except Exception:
+                err_body = ""
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < max_retries:
+                ra = exc.headers.get("Retry-After") if exc.headers else None
+                time.sleep(_retry_delay(attempt, base_backoff, ra))
+                last_exc = RuntimeError(f"OpenAI API HTTP {exc.code}: {err_body}")
+                continue
+            raise RuntimeError(f"OpenAI API HTTP {exc.code}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError) as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                time.sleep(_retry_delay(attempt, base_backoff))
+                continue
+            raise RuntimeError(f"OpenAI API request failed: {exc}") from exc
+
+    raise RuntimeError(f"OpenAI API request exhausted retries: {last_exc}")
+
+
+def _chunk_translatable_blocks(blocks: list[dict[str, Any]], max_chars: int = 4500) -> list[list[dict[str, Any]]]:
+    """Group non-locked blocks into chapter-respecting chunks to prevent truncation."""
+    chunks: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_len = 0
+    for b in blocks:
+        if b.get("locked") or b["type"] in {"code", "image", "divider", "embed"}:
+            continue
+        tlen = len(b.get("text") or "")
+        # Start a new chunk cleanly at H2 boundaries when chunk is already sizable
+        if cur and ((b["type"] in {"h1", "h2"} and cur_len >= max_chars // 2) or (cur_len + tlen > max_chars)):
+            chunks.append(cur)
+            cur = []
+            cur_len = 0
+        cur.append(b)
+        cur_len += tlen
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _build_prep_system_prompt(
+    *,
+    include_brief: bool,
+    include_review: bool,
+    review_count: int = 3,
+) -> str:
+    """Build Step 1 metadata/glossary prompt without wasting tokens on disabled fields."""
+    fields = [
+        "- title_zh: 精准、自然、符合中文科技媒体习惯的中文标题",
+        "- category: theory | frontier | engineering（theory=原理与理论，frontier=前沿与洞察，engineering=工程与实战）",
+        "- article_glossary: dict，仅补充本文新增的关键英文专业术语 -> 中文译法（首次出现保留英文）；已在 base_glossary 中的无需重复",
+    ]
+    allowed_keys = ["title_zh", "category", "article_glossary"]
+    if include_brief:
+        fields.append(
+            "- executive_brief: {core_question, tldr_3_sentences (list of 3 strings), "
+            "key_takeaways (list of 3 strings), difficulty (入门|进阶|深度), recommended_reason}"
+        )
+        allowed_keys.append("executive_brief")
+    if include_review:
+        fields.append(
+            f"- review_questions: list of {max(1, review_count)} concise Chinese reflection questions based on this article"
+        )
+        allowed_keys.append("review_questions")
+
+    extra_rule = (
+        "严格只返回以上字段的 JSON 对象，不要生成导读（executive_brief）或复盘题（review_questions）。"
+        if (not include_brief and not include_review)
+        else f"严格只返回以下字段的 JSON 对象：{', '.join(allowed_keys)}。"
+    )
+    return "你是资深 AI 技术编译专家。请通读文章并输出 JSON：\n" + "\n".join(fields) + "\n" + extra_rule
+
+
+def _select_high_risk_blocks(
+    source_doc: dict[str, Any],
+    translated_doc: dict[str, Any],
+    *,
+    max_blocks: int = 16,
+    max_chars: int = 8000,
+) -> list[dict[str, Any]]:
+    """Select translatable blocks with high risk of numeric, negation, or assertion drift."""
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for sb, db in zip(source_doc.get("blocks") or [], translated_doc.get("blocks") or []):
+        if sb.get("locked") or sb.get("type") in {"code", "image", "divider", "embed"}:
+            continue
+        src_text = (sb.get("text") or "").strip()
+        zh_text = (db.get("text_zh") or "").strip()
+        if not src_text or not zh_text:
+            continue
+
+        num_hits = len(HIGH_RISK_NUMBER_RE.findall(src_text))
+        neg_hits = len(HIGH_RISK_NEGATION_ASSERT_RE.findall(src_text))
+        if num_hits == 0 and neg_hits == 0:
+            continue
+
+        # Prioritize blocks where source numbers disappeared or length ratio looks suspicious
+        src_nums = set(NUMERIC_TOKEN_RE.findall(src_text))
+        missing_nums = [n for n in src_nums if n not in zh_text]
+        risk_score = num_hits * 3 + neg_hits * 2 + len(missing_nums) * 5
+        if len(src_text) >= 120 and len(zh_text) < len(src_text) * 0.18:
+            risk_score += 8
+
+        scored.append(
+            (
+                risk_score,
+                {
+                    "id": sb["id"],
+                    "type": sb["type"],
+                    "source_text": src_text,
+                    "draft_zh": zh_text,
+                    "required_links": sb.get("links") or [],
+                    "missing_numbers_hint": missing_nums,
+                },
+            )
+        )
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    selected: list[dict[str, Any]] = []
+    total_chars = 0
+    for _score, item in scored:
+        item_chars = len(item["source_text"]) + len(item["draft_zh"])
+        if selected and (len(selected) >= max_blocks or total_chars + item_chars > max_chars):
+            break
+        selected.append(item)
+        total_chars += item_chars
+    return selected
+
+
+def _run_fast_semantic_review(
+    source_doc: dict[str, Any],
+    dst: dict[str, Any],
+    merged_glossary: dict[str, str],
+    *,
+    article_dir: Path | None,
+    model: str,
+    api_key: str,
+    base_url: str,
+) -> dict[str, Any]:
+    """Run a fast single-pass audit on high-risk numbers, negations, and assertion strength."""
+    risk_blocks = _select_high_risk_blocks(source_doc, dst)
+    if not risk_blocks:
+        return {"enabled": True, "checked_blocks": 0, "revisions_applied": 0, "notes": []}
+
+    review_sys = (
+        "你是极其严谨的 AI 技术译审专家。请对给定的高风险译文块执行快速精确性复核，重点核查：\n"
+        "1. 数值、百分比、金额、倍数、版本及比较边界（如 over $100 与 >= 100 的区别）是否 100% 准确；\n"
+        "2. 否定关系、双重否定、例外条件（not / never / without / unless / doesn't mean）是否误翻或逻辑反转；\n"
+        "3. 断言强弱与限定词（might / may / must / only / always / rarely）是否被擅自夸大或弱化。\n"
+        "规则：\n"
+        "- 若译文已经准确忠实原文，绝对不要吹毛求疵，直接跳过不要放入 issues。\n"
+        "- 若确有实质性数值/否定/断言偏差，仅修正问题处，且必须完整保留原有段落内 \\n\\n 换行、"
+        "独立加粗小标题 **...**、列表标记、粗斜体/行内代码以及全部超链接 [译文](原URL)。\n"
+        '返回严格 JSON：{"issues": [{"id": "b0003", "issue": "简述偏差", "revised_text_zh": "修正后完整该块译文"}]}'
+    )
+    res = _openai_json(
+        [
+            {"role": "system", "content": review_sys},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "glossary": merged_glossary,
+                        "blocks_to_audit": risk_blocks,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        model=model,
+        api_key=api_key,
+        base_url=base_url,
+        temperature=0.1,
+    )
+
+    block_by_id = {b["id"]: b for b in dst.get("blocks") or []}
+    applied_notes: list[dict[str, str]] = []
+    for item in res.get("issues") or []:
+        bid = str(item.get("id") or "").strip()
+        revised = str(item.get("revised_text_zh") or "").strip()
+        if not bid or not revised or bid not in block_by_id:
+            continue
+        target_block = block_by_id[bid]
+        if target_block.get("locked") or target_block.get("type") in {"code", "image", "divider", "embed"}:
+            continue
+        old_text = target_block.get("text_zh") or ""
+        if revised == old_text:
+            continue
+        # Test-apply and verify structural integrity does not regress
+        target_block["text_zh"] = revised
+        if validate_translated_doc(source_doc, dst, article_dir=article_dir):
+            target_block["text_zh"] = old_text
+        else:
+            applied_notes.append({"id": bid, "issue": str(item.get("issue") or "")[:160]})
+
+    return {
+        "enabled": True,
+        "checked_blocks": len(risk_blocks),
+        "revisions_applied": len(applied_notes),
+        "notes": applied_notes,
+    }
+
+
+def translate_article_with_openai(
+    source_doc: dict[str, Any],
+    base_glossary: dict[str, str],
+    preferences: dict[str, Any],
+    *,
+    article_dir: Path | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Run full 3-step OpenAI translation + structural diff repair + optional semantic review."""
+    key = (api_key or os.environ.get("OPENAI_API_KEY") or "").strip()
+    if not key:
+        raise RuntimeError("OPENAI_API_KEY is not set.")
+    endpoint = (base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip()
+    mdl = (model or os.environ.get("OPENAI_MODEL") or "gpt-4.1").strip()
+    trans_cfg = preferences.get("translation") or {}
+    layout_cfg = preferences.get("layout") or {}
+    chunk_max = int(trans_cfg.get("chunk_max_chars") or 4500)
+    semantic_review_enabled = bool(trans_cfg.get("semantic_review", True))
+    include_brief = bool(layout_cfg.get("include_executive_brief", False))
+    include_review = bool(layout_cfg.get("include_daily_review_questions", False))
+    review_count = int(layout_cfg.get("review_question_count") or 3)
+
+    meta = source_doc["meta"]
+    blocks = source_doc["blocks"]
+    preview_text = "\n".join(
+        (b.get("plain_text") or b.get("text") or "") for b in blocks if not b.get("locked")
+    )[:9000]
+
+    # Step 1: Extract article-level title, category, glossary (and brief/questions ONLY when enabled)
+    prep_sys = _build_prep_system_prompt(
+        include_brief=include_brief,
+        include_review=include_review,
+        review_count=review_count,
+    )
+    prep = _openai_json(
+        [
+            {"role": "system", "content": prep_sys},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "title": meta["title"],
+                        "author": f"{meta['author_name']} (@{meta['author_handle']})",
+                        "base_glossary": base_glossary,
+                        "article_excerpt": preview_text,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        model=mdl,
+        api_key=key,
+        base_url=endpoint,
+    )
+
+    merged_glossary = dict(base_glossary)
+    merged_glossary.update(prep.get("article_glossary") or {})
+
+    # Step 2: Chunked block-level translation preserving layout, subheadings, lists, styles & links
+    chunks = _chunk_translatable_blocks(blocks, max_chars=chunk_max)
+    translated_map: dict[str, str] = {}
+    trans_sys = (
+        "你是顶级中文科技媒体技术编译。请逐块将给定的结构化文本块精准翻译为自然、专业、流畅的中文。\n"
+        "硬性规则：\n"
+        "1. 必须原样保留每个块的 id，严禁合并、拆分或遗漏任何块。\n"
+        "2. 完整保留段落内部的 `\\n\\n` 双换行分段结构与单换行 `\\n` 列表结构，严禁把多段合并成一段。\n"
+        "3. 完整保留原文中的独立加粗小标题行 `**...**`（如独立成行的 `**小标题**`），不要改成 `#` 标题，不要去掉 `**`，也不要在纯小标题末尾擅自加句号。\n"
+        "4. 完整保留无序列表（`- ` / `* ` / `• `）与有序列表（`1. ` / `2. `）的行首标记，以及全部行内 Markdown 样式：`***粗斜体***`、`**加粗**`、`*斜体*`、`` `行内代码` `` 和全部超链接 `[译文](原URL)`，绝不能丢失、改写或截断任何 URL。\n"
+        "5. 严格遵守给定术语表；首次出现的重要英文专业术语采用「中文（English Term）」格式，代码标识符/函数名/变量名/模型名保持英文原样。\n"
+        "6. 严禁漏译、偷懒总结或擅自夸大/弱化作者原意；数字、百分比、金额、比较边界、否定关系、假设与断言必须 100% 忠实原文。\n"
+        '返回严格 JSON：{"translations": [{"id": "b0001", "text_zh": "..."}]}'
+    )
+
+    prev_tail = ""
+    for chunk in chunks:
+        chunk_input = [
+            {"id": b["id"], "type": b["type"], "text": b["text"], "required_links": b.get("links") or []}
+            for b in chunk
+        ]
+        res = _openai_json(
+            [
+                {"role": "system", "content": trans_sys},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "article_title": meta["title"],
+                            "glossary": merged_glossary,
+                            "previous_context_tail": prev_tail[-400:],
+                            "blocks": chunk_input,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+            model=mdl,
+            api_key=key,
+            base_url=endpoint,
+        )
+        for item in res.get("translations") or []:
+            if item.get("id") and item.get("text_zh") is not None:
+                translated_map[str(item["id"])] = str(item["text_zh"]).strip()
+        if chunk:
+            prev_tail = translated_map.get(chunk[-1]["id"], "")
+
+    # Assemble translated doc
+    dst = copy.deepcopy(source_doc)
+    raw_cat = str(
+        prep.get("category") or (source_doc.get("editorial") or {}).get("category") or "frontier"
+    ).strip().lower()
+    dst["meta"]["title_zh"] = (prep.get("title_zh") or meta["title"]).strip()
+    dst["meta"]["category"] = raw_cat if raw_cat in VALID_CATEGORIES else "frontier"
+    dst["executive_brief"] = (prep.get("executive_brief") or {}) if include_brief else {}
+    dst["review_questions"] = (prep.get("review_questions") or []) if include_review else []
+    dst["glossary_used"] = prep.get("article_glossary") or {}
+
+    for b in dst["blocks"]:
+        if not b.get("locked") and b["type"] not in {"code", "image", "divider", "embed"}:
+            b["text_zh"] = translated_map.get(b["id"], "")
+
+    # Step 3a: Automated structural diff validation + targeted per-block repair
+    errors = validate_translated_doc(source_doc, dst, article_dir=article_dir)
+    if errors:
+        bad_ids = {e.split(":")[0] for e in errors if e.startswith("b")}
+        if bad_ids:
+            repair_blocks = [b for b in blocks if b["id"] in bad_ids]
+            repair_res = _openai_json(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            trans_sys
+                            + "\n注意：以下是结构校验失败的块，请务必修复报错并完整保留 \\n\\n 换行、独立加粗小标题 **...**、列表、粗斜体与全部超链接 URL。"
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {
+                                "errors": errors,
+                                "glossary": merged_glossary,
+                                "blocks": [
+                                    {
+                                        "id": b["id"],
+                                        "type": b["type"],
+                                        "text": b["text"],
+                                        "required_links": b.get("links") or [],
+                                    }
+                                    for b in repair_blocks
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
+                    },
+                ],
+                model=mdl,
+                api_key=key,
+                base_url=endpoint,
+            )
+            for item in repair_res.get("translations") or []:
+                bid = str(item.get("id") or "")
+                for b in dst["blocks"]:
+                    if b["id"] == bid:
+                        b["text_zh"] = str(item.get("text_zh") or "").strip()
+
+    pre_review_errors = validate_translated_doc(source_doc, dst, article_dir=article_dir)
+    if pre_review_errors:
+        raise RuntimeError(f"Translation failed structural validation after repair: {pre_review_errors[:10]}")
+
+    # Step 3b: Fast high-risk semantic review for numbers, negations, and assertions
+    if semantic_review_enabled:
+        dst["semantic_review"] = _run_fast_semantic_review(
+            source_doc,
+            dst,
+            merged_glossary,
+            article_dir=article_dir,
+            model=mdl,
+            api_key=key,
+            base_url=endpoint,
+        )
+    else:
+        dst["semantic_review"] = {"enabled": False, "checked_blocks": 0, "revisions_applied": 0, "notes": []}
+
+    final_errors = validate_translated_doc(source_doc, dst, article_dir=article_dir)
+    if final_errors:
+        raise RuntimeError(f"Translation failed final structural validation: {final_errors[:10]}")
+
+    if article_dir:
+        (article_dir / "translated_doc.json").write_text(
+            json.dumps(dst, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    return dst

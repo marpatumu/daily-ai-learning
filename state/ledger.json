@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "exported_at": "2026-12-21T08:52:11+00:00",
+  "seen_articles": [
+    {
+      "tweet_id": "2133821323004760171",
+      "article_id": "2133335290442067968",
+      "canonical_url": "https://x.com/i/status/2133821323004760171",
+      "content_hash": "0ef99681b929aac5c3e13f103190d1790200cabf7bfb2f38e9e146cb2a889cfc",
+      "title": "Testing for coding agents",
+      "author_handle": "addyosmani",
+      "category": "engineering",
+      "score": 90.0,
+      "status": "delivered",
+      "edition_id": "2026-12-21",
+      "published_at": "Fri Dec 18 07:07:02 +0000 2026",
+      "seen_at": "2026-12-21T08:51:03+00:00"
+    }
+  ],
+  "deliveries": [
+    {
+      "edition_id": "2026-12-21",
+      "part": "card",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-21-card",
+      "status": "sent",
+      "message_id": "om_x100b7dbac838f4a0c2d8724508b665c",
+      "file_key": "",
+      "error": "",
+      "updated_at": "2026-12-21T08:50:59+00:00"
+    },
+    {
+      "edition_id": "2026-12-21",
+      "part": "pdf",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-21-pdf",
+      "status": "sent",
+      "message_id": "om_x100b7dbac9f430b0dd96d56595c4ba1",
+      "file_key": "",
+      "error": "",
+      "updated_at": "2026-12-21T08:51:03+00:00"
+    }
+  ]
+}

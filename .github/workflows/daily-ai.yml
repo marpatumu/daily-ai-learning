@@ -1,0 +1,182 @@
+name: Daily AI Learning Digest
+
+on:
+  schedule:
+    # 23:35 UTC = 07:35 Beijing Time (leaves 10-25 min buffer for GitHub Actions cron jitter -> ~07:45-08:00 BJT delivery)
+    - cron: "35 23 * * *"
+  workflow_dispatch:
+    inputs:
+      urls:
+        description: "可选：手动指定 X 文章链接（空格分隔），留空则自动发现今日头号深文"
+        type: string
+        required: false
+        default: ""
+      date:
+        description: "可选：指定刊期日期 YYYY-MM-DD（留空默认北京时间当日）"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "仅生成并验收 PDF（上传调试 Artifact，不推送飞书且不写回账本）"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  # Prevent duplicate concurrent runs (e.g. manual dispatch overlapping cron) from double-pushing or conflicting on ledger.json
+  group: daily-ai-learning-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  daily-digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Pre-flight environment & secrets check
+        shell: bash
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          TWITTERAPI_IO_KEY: ${{ secrets.TWITTERAPI_IO_KEY }}
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_OPEN_ID: ${{ secrets.FEISHU_OPEN_ID }}
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+
+          if [ -z "${OPENAI_API_KEY:-}" ]; then
+            MISSING+=("OPENAI_API_KEY")
+          fi
+          if [ -z "${FEISHU_APP_ID:-}" ]; then
+            MISSING+=("FEISHU_APP_ID")
+          fi
+          if [ -z "${FEISHU_APP_SECRET:-}" ]; then
+            MISSING+=("FEISHU_APP_SECRET")
+          fi
+          if [ -z "${FEISHU_OPEN_ID:-}" ]; then
+            MISSING+=("FEISHU_OPEN_ID")
+          fi
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::缺少必填 GitHub Actions Secrets: ${MISSING[*]}。请前往仓库 Settings -> Secrets and variables -> Actions 补齐后重试（已前置拦截，未消耗 OpenAI 额度）。"
+            exit 1
+          fi
+
+          if [ -z "${TWITTERAPI_IO_KEY:-}" ]; then
+            echo "::warning::未配置 TWITTERAPI_IO_KEY：本次将自动退回免费 BestBlogs.dev RSS 发现源（建议补充该 Secret 以启用精选博主池与全网高赞 X Articles 搜索）。"
+          else
+            echo "Discovery source: TwitterAPI.io (primary) + BestBlogs.dev RSS (supplement)"
+          fi
+
+          if [ -n "${INPUT_DATE:-}" ] && ! [[ "${INPUT_DATE}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::输入参数 date 格式非法: '${INPUT_DATE}'，必须为 YYYY-MM-DD。"
+            exit 1
+          fi
+
+          echo "Pre-flight check passed (dry_run=${INPUT_DRY_RUN:-false})."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Chinese fonts (Noto CJK SC), verify fc-list & install Python deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fontconfig fonts-noto-cjk
+          fc-cache -fv > /dev/null
+          echo "=== Verifying cloud Chinese fonts (fc-list :lang=zh) ==="
+          ZH_FONTS="$(fc-list :lang=zh)"
+          echo "${ZH_FONTS}" | head -n 30
+          if ! echo "${ZH_FONTS}" | grep -qi "Noto"; then
+            echo "::error::未检测到 Noto CJK 中文字体，终止渲染以防止 PDF 乱码。"
+            exit 1
+          fi
+          pip install --upgrade pip -q
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium for PDF rendering
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-save playwright
+          npx playwright install chromium --with-deps
+
+      - name: Run Daily AI Learning Pipeline (1 Monograph / Day)
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL || vars.OPENAI_BASE_URL || '' }}
+          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL || vars.OPENAI_MODEL || 'gpt-4.1' }}
+          OPENAI_SCREEN_MODEL: ${{ secrets.OPENAI_SCREEN_MODEL || vars.OPENAI_SCREEN_MODEL || 'gpt-4.1-mini' }}
+          TWITTERAPI_IO_KEY: ${{ secrets.TWITTERAPI_IO_KEY }}
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_OPEN_ID: ${{ secrets.FEISHU_OPEN_ID }}
+          FEISHU_DELIVERY_MODE: cloud_api
+          INPUT_URLS: ${{ inputs.urls }}
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          CMD=(python -m src.pipeline run)
+          if [ -n "${INPUT_DATE:-}" ]; then
+            CMD+=(--date "${INPUT_DATE}")
+          fi
+          if [ -n "${INPUT_URLS:-}" ]; then
+            read -r -a URL_ARRAY <<< "${INPUT_URLS}"
+            CMD+=(--urls "${URL_ARRAY[@]}")
+          fi
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            CMD+=(--dry-run)
+          fi
+          "${CMD[@]}"
+
+      - name: Upload QA report & PDF artifact on dry-run (7d retention)
+        if: always() && inputs.dry_run == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-ai-dry-run-output
+          path: output/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Persist non-sensitive dedup & delivery ledger
+        if: always() && inputs.dry_run != true
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ ! -f state/ledger.json ] || [ -z "$(git status --porcelain state/ledger.json)" ]; then
+            echo "No changes in state/ledger.json; skipping commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/ledger.json
+          git commit -m "chore(ledger): sync daily dedup & delivery state [skip ci]"
+          git pull --rebase origin "${TARGET_BRANCH}"
+          git push origin "HEAD:${TARGET_BRANCH}"

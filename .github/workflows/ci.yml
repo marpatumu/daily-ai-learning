@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    paths-ignore:
+      - "state/ledger.json"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install --upgrade pip -q
+          pip install -r requirements.txt
+
+      - name: Syntax check (py_compile, JSON configs & JS scripts)
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          find src tests -name '*.py' -print0 | xargs -0 python -m py_compile
+          python - <<'PY'
+          import json, pathlib
+          for p in [*sorted(pathlib.Path("config").glob("*.json")), pathlib.Path("state/ledger.json")]:
+              json.loads(p.read_text(encoding="utf-8"))
+              print(f"JSON OK: {p}")
+          PY
+          node --check src/rendering/render_pdf.mjs
+          node --check deploy/cloudflare-trigger/worker.js
+
+      - name: Run unit tests
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tests -v
