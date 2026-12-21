@@ -45,8 +45,8 @@
   "bestblogs_supplement": {
     "enabled": true,
     "rss_urls": [
-      "https://www.bestblogs.dev/zh/feeds/rss?category=ai&type=twitter&minScore=85&timeFilter=3d",
-      "https://www.bestblogs.dev/en/feeds/rss?category=ai&type=twitter&minScore=85&timeFilter=3d"
+      "https://www.bestblogs.dev/zh/feeds/rss?category=ai&type=twitter&timeFilter=1w",
+      "https://www.bestblogs.dev/en/feeds/rss?category=ai&type=twitter&timeFilter=1w"
     ],
     "unwrap_quotes": true,
     "max_items": 25,

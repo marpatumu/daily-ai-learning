@@ -443,6 +443,8 @@ def _extract_single_candidate(
     url_or_id: str,
     articles_root: Path,
     sources_cfg: dict[str, Any],
+    *,
+    download_images: bool = True,
 ) -> tuple[dict[str, Any], Path]:
     tid = parse_tweet_id(url_or_id)
     art_dir = articles_root / tid
@@ -451,18 +453,18 @@ def _extract_single_candidate(
     doc: dict[str, Any] | None = None
     try:
         raw = fetch_fxtwitter(tid)
-        doc = fxtwitter_to_ir(raw, art_dir, download_images=True)
+        doc = fxtwitter_to_ir(raw, art_dir, download_images=download_images)
         # If FxTwitter returned only an x.com/i/article stub without body, try TwitterAPI.io fallback.
         if _is_empty_x_article_stub(doc) and has_twitterapi_key:
             try:
                 fb = fetch_article_fallback(tid)
-                doc = _twitterapi_fallback_to_ir(fb, tid, art_dir, download_images=True)
+                doc = _twitterapi_fallback_to_ir(fb, tid, art_dir, download_images=download_images)
             except Exception as fb_err:
                 print(f"[WARN] TwitterAPI.io stub fallback failed for {tid}: {fb_err}", file=sys.stderr)
     except Exception as fx_err:
         if has_twitterapi_key:
             fb = fetch_article_fallback(tid)
-            doc = _twitterapi_fallback_to_ir(fb, tid, art_dir, download_images=True)
+            doc = _twitterapi_fallback_to_ir(fb, tid, art_dir, download_images=download_images)
         else:
             raise fx_err
 
@@ -951,15 +953,25 @@ def cmd_run(args: argparse.Namespace) -> int:
                 uniq[tid] = c
         cand_list = list(uniq.values())
 
-        # 2. Extract + L1/L2/L3 dedup + rule prefilter
+        # 2. Extract (text-only first for speed) + L1/L2/L3 dedup + rule prefilter
         articles_root = DATA_DIR / "articles" / edition_date
         extracted: list[tuple[dict[str, Any], Path]] = []
+        dedup_skipped = 0
+        extract_errors = 0
+        prefilter_rejected: dict[str, int] = {}
+        dl_during_extract = bool(args.urls)
+        max_pool = 10
+
         for c in cand_list:
             if db.check_duplicate(tweet_id=c["tweet_id"], url=c.get("url") or ""):
+                dedup_skipped += 1
                 continue
             try:
-                doc, adir = _extract_single_candidate(c["tweet_id"], articles_root, sources_cfg)
+                doc, adir = _extract_single_candidate(
+                    c["tweet_id"], articles_root, sources_cfg, download_images=dl_during_extract
+                )
             except Exception as ext_err:
+                extract_errors += 1
                 print(f"[WARN] Extract failed for {c['tweet_id']}: {ext_err}", file=sys.stderr)
                 continue
             m = doc["meta"]
@@ -969,12 +981,22 @@ def cmd_run(args: argparse.Namespace) -> int:
                 url=m["url"],
                 content_hash=m["content_hash"],
             ):
+                dedup_skipped += 1
                 continue
-            ok, _reason = rule_prefilter(doc)
+            ok, reason = rule_prefilter(doc)
             if ok:
                 extracted.append((doc, adir))
-            if len(extracted) >= 15:
+            else:
+                rk = reason.split("(")[0]
+                prefilter_rejected[rk] = prefilter_rejected.get(rk, 0) + 1
+            if not args.urls and len(extracted) >= max_pool:
                 break
+
+        print(
+            f"[INFO] Funnel: discovered={len(cand_list)} dedup_skipped={dedup_skipped} "
+            f"extract_errors={extract_errors} prefilter_pass={len(extracted)} rejected={prefilter_rejected}",
+            file=sys.stderr,
+        )
 
         # 3. Rank with OpenAI (skip ranking if explicit manual URLs were passed)
         if args.urls:
@@ -985,7 +1007,17 @@ def cmd_run(args: argparse.Namespace) -> int:
             selected_docs = score_candidates_with_openai(
                 [d for d, _ in extracted], recent, prefs
             )
-            selected_pairs = [(d, dir_by_tid[d["meta"]["tweet_id"]]) for d in selected_docs]
+            selected_pairs = []
+            for d in selected_docs:
+                tid = d["meta"]["tweet_id"]
+                editorial = d.get("editorial")
+                # Now download images ONLY for the winning selected article(s)
+                full_doc, full_dir = _extract_single_candidate(
+                    tid, articles_root, sources_cfg, download_images=True
+                )
+                if editorial:
+                    full_doc["editorial"] = editorial
+                selected_pairs.append((full_doc, full_dir))
 
         if not selected_pairs:
             db.log_run(

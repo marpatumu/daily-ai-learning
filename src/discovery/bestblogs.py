@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from src.extraction.fxtwitter import fetch_fxtwitter
@@ -91,6 +92,9 @@ def discover_via_bestblogs(
     seen_ids: set[str] = set()
     candidates: list[dict[str, Any]] = []
 
+    raw_items: list[tuple[str, str, str]] = []
+    seen_seed_ids: set[str] = set()
+
     for rss_url in cfg.get("rss_urls") or []:
         try:
             xml_text = _fetch_rss_xml(rss_url, timeout=20)
@@ -101,60 +105,74 @@ def discover_via_bestblogs(
 
         for item in root.findall(".//item")[:item_limit]:
             tid = _extract_status_id_from_item(item)
-            if not tid:
+            if not tid or tid in seen_seed_ids:
                 continue
+            seen_seed_ids.add(tid)
             title = (item.findtext("title") or "").strip()
             pub = (item.findtext("pubDate") or "").strip()
+            raw_items.append((tid, title, pub))
 
-            # Unwrap quote chain: if a commentator quotes an original X Article, capture the original!
-            target_id = tid
-            origin = "bestblogs_rss"
-            if unwrap_quotes:
-                try:
-                    fx = fetch_fxtwitter(tid, timeout=15)
-                    tw = fx.get("tweet") or {}
-                    unwrapped, hops = _unwrap_quote_target(tw, max_hops=2)
-                    if hops and unwrapped.get("id"):
-                        target_id = str(unwrapped["id"])
-                        origin = f"bestblogs_quote_unwrap(from:{'->'.join(hops)})"
-                        tw = unwrapped
-                    if target_id not in seen_ids:
-                        seen_ids.add(target_id)
-                        author = tw.get("author") or {}
-                        candidates.append(
-                            {
-                                "tweet_id": target_id,
-                                "url": tw.get("url") or f"https://x.com/i/status/{target_id}",
-                                "author_name": author.get("name") or "",
-                                "author_handle": author.get("screen_name") or "",
-                                "text": (tw.get("article") or {}).get("title") or tw.get("text") or title,
-                                "created_at": tw.get("created_at") or pub,
-                                "likes": int(tw.get("likes") or 0),
-                                "bookmarks": int(tw.get("bookmarks") or 0),
-                                "retweets": int(tw.get("retweets") or 0),
-                                "views": int(tw.get("views") or 0),
-                                "discovery_origin": origin,
-                            }
-                        )
-                    continue
-                except Exception:
-                    pass
+    def _resolve_item(entry: tuple[str, str, str]) -> dict[str, Any]:
+        tid, title, pub = entry
+        target_id = tid
+        origin = "bestblogs_rss"
+        if unwrap_quotes:
+            try:
+                fx = fetch_fxtwitter(tid, timeout=15)
+                tw = fx.get("tweet") or {}
+                unwrapped, hops = _unwrap_quote_target(tw, max_hops=2)
+                if hops and unwrapped.get("id"):
+                    target_id = str(unwrapped["id"])
+                    origin = f"bestblogs_quote_unwrap(from:{'->'.join(hops)})"
+                    tw = unwrapped
+                author = tw.get("author") or {}
+                has_article = bool(isinstance(tw.get("article"), dict) and tw["article"].get("title"))
+                return {
+                    "tweet_id": target_id,
+                    "url": tw.get("url") or f"https://x.com/i/status/{target_id}",
+                    "author_name": author.get("name") or "",
+                    "author_handle": author.get("screen_name") or "",
+                    "text": (tw.get("article") or {}).get("title") or tw.get("text") or title,
+                    "created_at": tw.get("created_at") or pub,
+                    "likes": int(tw.get("likes") or 0),
+                    "bookmarks": int(tw.get("bookmarks") or 0),
+                    "retweets": int(tw.get("retweets") or 0),
+                    "views": int(tw.get("views") or 0),
+                    "has_article": has_article,
+                    "discovery_origin": origin,
+                }
+            except Exception:
+                pass
+        return {
+            "tweet_id": target_id,
+            "url": f"https://x.com/i/status/{target_id}",
+            "author_name": "",
+            "author_handle": "",
+            "text": title,
+            "created_at": pub,
+            "likes": 0,
+            "bookmarks": 0,
+            "retweets": 0,
+            "views": 0,
+            "has_article": False,
+            "discovery_origin": origin,
+        }
 
-            if target_id not in seen_ids:
-                seen_ids.add(target_id)
-                candidates.append(
-                    {
-                        "tweet_id": target_id,
-                        "url": f"https://x.com/i/status/{target_id}",
-                        "author_name": "",
-                        "author_handle": "",
-                        "text": title,
-                        "created_at": pub,
-                        "likes": 0,
-                        "bookmarks": 0,
-                        "retweets": 0,
-                        "views": 0,
-                        "discovery_origin": origin,
-                    }
-                )
+    if len(raw_items) > 1 and unwrap_quotes:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            resolved = list(pool.map(_resolve_item, raw_items))
+    else:
+        resolved = [_resolve_item(it) for it in raw_items]
+
+    for cand in resolved:
+        tid = cand["tweet_id"]
+        if tid not in seen_ids:
+            seen_ids.add(tid)
+            candidates.append(cand)
+
+    # Prioritize native X Articles first, then highest bookmarks & views
+    candidates.sort(
+        key=lambda c: (bool(c.get("has_article")), int(c.get("bookmarks") or 0), int(c.get("views") or 0)),
+        reverse=True,
+    )
     return candidates

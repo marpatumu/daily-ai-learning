@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -137,6 +138,7 @@ def _openai_chat_json(
         "model": model,
         "messages": messages,
         "temperature": temperature,
+        "max_tokens": 8192,
         "response_format": {"type": "json_object"},
     }
     body_bytes = json.dumps(payload).encode("utf-8")
@@ -255,6 +257,25 @@ def score_candidates_with_openai(
         base_url=endpoint,
     )
     evals = {int(e["idx"]): e for e in result.get("evaluations", []) if "idx" in e}
+    if evals:
+        summary_log = sorted(
+            [
+                (
+                    docs[i]["meta"].get("tweet_id", ""),
+                    float(ev.get("total_score", 0)),
+                    ev.get("category", "?"),
+                    bool(ev.get("is_semantic_duplicate")),
+                    (docs[i]["meta"].get("title") or "")[:45],
+                )
+                for i, ev in evals.items()
+                if 0 <= i < len(docs)
+            ],
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        print(f"[INFO] Scorer evaluated {len(evals)}/{len(docs)}; top={summary_log[:5]}", file=sys.stderr)
+    else:
+        print(f"[WARN] Scorer returned 0 evaluations; raw keys={list(result.keys())}", file=sys.stderr)
 
     min_score = float(preferences.get("min_quality_score", 80))
     total_recent = int(balance["total_recent"])
