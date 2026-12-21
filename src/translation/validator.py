@@ -7,6 +7,20 @@ from pathlib import Path
 from typing import Any
 
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\((https?://[^)\s]+)\)")
+EN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u2f00-\u2fdf]")
+PURE_URL_RE = re.compile(r"^https?://\S+$", re.I)
+
+
+def _needs_caption_translation(caption: str) -> bool:
+    cap = (caption or "").strip()
+    if len(cap) <= 5:
+        return False
+    if PURE_URL_RE.match(cap):
+        return False
+    if CJK_CHAR_RE.search(cap):
+        return False
+    return bool(EN_WORD_RE.search(cap))
 
 
 def _extract_md_urls(text: str) -> list[str]:
@@ -51,6 +65,13 @@ def validate_translated_doc(
                 img_file = article_dir / sb["image_path"]
                 if not img_file.is_file() or img_file.stat().st_size == 0:
                     errors.append(f"{bid}: missing_local_image({sb['image_path']})")
+            src_cap = (sb.get("caption") or "").strip()
+            if _needs_caption_translation(src_cap):
+                cap_zh = (db.get("caption_zh") or "").strip()
+                if not cap_zh:
+                    errors.append(f"{bid}: missing_caption_zh")
+                elif "\ufffd" in cap_zh or ("???" in cap_zh and "???" not in src_cap):
+                    errors.append(f"{bid}: garbled_caption_placeholder_detected")
         elif btype in {"divider", "embed"}:
             continue
         else:
@@ -64,7 +85,7 @@ def validate_translated_doc(
                 for u in src_urls:
                     if u not in dst_urls and u not in zh_text:
                         errors.append(f"{bid}: missing_link({u})")
-            if "\ufffd" in zh_text or "???" in zh_text:
+            if "\ufffd" in zh_text or ("???" in zh_text and "???" not in (sb.get("text") or "")):
                 errors.append(f"{bid}: garbled_placeholder_detected")
 
     return errors

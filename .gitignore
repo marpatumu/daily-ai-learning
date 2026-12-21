@@ -8,8 +8,10 @@ data/
 output/
 runtime/
 logs/
+*.log
 *.pdf
 *.png
 *.sqlite
 *.sqlite-journal
 node_modules/
+package-lock.json

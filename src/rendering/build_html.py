@@ -85,12 +85,24 @@ def _extract_section_headings(blocks: list[dict[str, Any]], limit: int = 6) -> l
     return headings[:limit]
 
 
+ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*|\s)(.+?)(?<!\s)\*(?!\*)")
+
+
 def _render_inline_styles_only(text: str) -> str:
-    s = html.escape(text)
+    tokens: list[str] = []
+
+    def stash(html_frag: str) -> str:
+        idx = len(tokens)
+        tokens.append(html_frag)
+        return f"\x00STOK{idx}\x00"
+
+    s = re.sub(r"`([^`]+)`", lambda m: stash(f"<code>{html.escape(m.group(1))}</code>"), text)
+    s = html.escape(s)
     s = re.sub(r"\*\*\*(.+?)\*\*\*", r"<strong><em>\1</em></strong>", s)
     s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
-    s = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", s)
-    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+    s = ITALIC_RE.sub(r"<em>\1</em>", s)
+    for idx in range(len(tokens) - 1, -1, -1):
+        s = s.replace(f"\x00STOK{idx}\x00", tokens[idx])
     return s
 
 
@@ -110,15 +122,17 @@ def _render_inline_markdown(text: str) -> str:
         inner = _render_inline_styles_only(label)
         return stash(f'<a href="{url}">{inner}</a>')
 
-    s = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", repl_link, raw)
-    s = re.sub(r"`([^`]+)`", lambda m: stash(f"<code>{html.escape(m.group(1))}</code>"), s)
+    # Stash inline code first so links/asterisks inside `...` are never parsed as Markdown
+    s = re.sub(r"`([^`]+)`", lambda m: stash(f"<code>{html.escape(m.group(1))}</code>"), raw)
+    s = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", repl_link, s)
     s = html.escape(s)
     s = re.sub(r"\*\*\*(.+?)\*\*\*", r"<strong><em>\1</em></strong>", s)
     s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
-    s = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", s)
+    s = ITALIC_RE.sub(r"<em>\1</em>", s)
 
-    for idx, frag in enumerate(tokens):
-        s = s.replace(f"\x00TOK{idx}\x00", frag)
+    # Restore tokens in reverse order so nested tokens (e.g. inline code inside link labels) expand cleanly
+    for idx in range(len(tokens) - 1, -1, -1):
+        s = s.replace(f"\x00TOK{idx}\x00", tokens[idx])
     return s
 
 
@@ -173,9 +187,11 @@ def _render_blocks_html(blocks: list[dict[str, Any]], article_dir: Path) -> str:
             out.append('<hr class="section-divider" />')
         elif btype == "code":
             lang = html.escape((b.get("code_lang") or "CODE").upper())
-            code_esc = html.escape(b.get("text") or "")
+            raw_code = b.get("text") or ""
+            card_cls = "code-card code-card-long" if len(raw_code.splitlines()) > 25 else "code-card"
+            code_esc = html.escape(raw_code)
             out.append(
-                f'<div class="code-card"><div class="code-header"><span>{lang}</span></div>'
+                f'<div class="{card_cls}"><div class="code-header"><span>{lang}</span></div>'
                 f"<pre><code>{code_esc}</code></pre></div>"
             )
         elif btype == "image":
@@ -221,7 +237,7 @@ def _render_blocks_html(blocks: list[dict[str, Any]], article_dir: Path) -> str:
                 cls = ""
                 is_last_sp = sp_idx == len(sub_paras) - 1
                 next_is_struct = (i + 1 < n and blocks[i + 1]["type"] in {"ul", "ol", "code", "image"})
-                if len(sp) <= 55 and sp.endswith(("：", ":")) and (not is_last_sp or next_is_struct):
+                if len(sp) <= 95 and sp.endswith(("：", ":")) and (not is_last_sp or next_is_struct):
                     cls = ' class="lead-in"'
                 rendered_sp = "<br/>".join(_render_inline_markdown(ln) for ln in lines)
                 out.append(f"<p{cls}>{rendered_sp}</p>")
@@ -1242,6 +1258,11 @@ def build_edition_html(
       background: #18181B;
       break-inside: avoid;
     }}
+    .code-card-long {{
+      break-inside: auto;
+      page-break-inside: auto;
+      overflow: visible;
+    }}
     .code-header {{
       background: #27272A;
       color: #A1A1AA;
@@ -1249,6 +1270,9 @@ def build_edition_html(
       font-size: 8.4pt;
       padding: 2mm 4.5mm;
       letter-spacing: 0.1em;
+      border-radius: 4px 4px 0 0;
+      break-after: avoid;
+      page-break-after: avoid;
     }}
     .code-card pre {{
       margin: 0;

@@ -969,9 +969,11 @@ class FeishuCloudDeliveryTests(unittest.TestCase):
 
                     msg_calls_after_run1 = [c for c in calls if c["endpoint"] in {"upload", "message"}]
                     self.assertEqual(len(msg_calls_after_run1), 3)
-                    self.assertEqual(msg_calls_after_run1[0]["msg_type"], "interactive")
-                    self.assertEqual(msg_calls_after_run1[0]["uuid"], "dai-2026-12-21-card")
-                    card_json = json.loads(msg_calls_after_run1[0]["body"]["content"])
+                    # Upload PDF FIRST so upload errors never leave an orphan card
+                    self.assertEqual(msg_calls_after_run1[0]["endpoint"], "upload")
+                    self.assertEqual(msg_calls_after_run1[1]["msg_type"], "interactive")
+                    self.assertEqual(msg_calls_after_run1[1]["uuid"], "dai-2026-12-21-card")
+                    card_json = json.loads(msg_calls_after_run1[1]["body"]["content"])
                     card_md = card_json["body"]["elements"][0]["content"]
                     self.assertNotIn("导读", card_md)
                     self.assertIn("面向编程智能体的测试实践", card_md)
@@ -1059,11 +1061,12 @@ class FeishuCloudDeliveryTests(unittest.TestCase):
                             articles=articles,
                             pdf_path=pdf_path,
                         )
-                    self.assertEqual(db.get_delivery("2026-12-21-partial", "card")["status"], "sent")
+                    # Upload-first: HTTP 400 on /im/v1/files marks pdf as failed and sends ZERO orphan cards
+                    self.assertIsNone(db.get_delivery("2026-12-21-partial", "card"))
                     self.assertEqual(db.get_delivery("2026-12-21-partial", "pdf")["status"], "failed")
-                    self.assertEqual(sent_msg_types, ["interactive"])
+                    self.assertEqual(sent_msg_types, [])
 
-                    # Retry after fixing PDF upload -> card skipped, ONLY pdf sent!
+                    # Retry after fixing PDF upload -> uploads PDF and sends card + file cleanly
                     fail_pdf_upload = False
                     res_retry = push_edition_to_feishu(
                         db=db,
@@ -1072,10 +1075,11 @@ class FeishuCloudDeliveryTests(unittest.TestCase):
                         articles=articles,
                         pdf_path=pdf_path,
                     )
-                    self.assertTrue(res_retry["card"]["skipped"])
+                    self.assertEqual(res_retry["card"]["sent"], True)
                     self.assertEqual(res_retry["pdf"]["sent"], True)
                     self.assertEqual(res_retry["pdf"]["file_key"], "file_v3_retry_ok")
                     self.assertEqual(sent_msg_types, ["interactive", "file"])
+                    self.assertEqual(db.get_delivery("2026-12-21-partial", "card")["status"], "sent")
                     self.assertEqual(db.get_delivery("2026-12-21-partial", "pdf")["status"], "sent")
             finally:
                 db.close()

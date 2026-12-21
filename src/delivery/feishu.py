@@ -1,8 +1,10 @@
 """Feishu Bot delivery supporting direct Cloud Open Platform HTTPS API and local lark-cli."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.error
@@ -12,15 +14,67 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from src.config import child_env
 from src.storage.db import WorkflowDB
 
 FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+MAX_FEISHU_PDF_BYTES = 29 * 1024 * 1024  # Feishu /im/v1/files limit is 30MB
 CATEGORY_LABELS = {
     "theory": "原理与理论",
     "frontier": "前沿与洞察",
     "engineering": "工程与实战",
 }
+
+
+def _build_idempotency_key(edition_id: str, suffix: str, max_len: int = 50) -> str:
+    """Build <=50-char idempotency key preserving the trailing -suffix to prevent truncation collisions."""
+    raw = f"dai-{edition_id}-{suffix}"
+    if len(raw) <= max_len:
+        return raw
+    digest = hashlib.sha1(edition_id.encode("utf-8")).hexdigest()[:8]
+    prefix = "dai-"
+    tail = f"-{digest}-{suffix}"
+    keep = max(0, max_len - len(prefix) - len(tail))
+    body = edition_id[:keep].rstrip("-")
+    if body:
+        return f"{prefix}{body}{tail}"[:max_len]
+    return f"{prefix}{digest}-{suffix}"[:max_len]
+
+
+def _read_http_error_summary(exc: urllib.error.HTTPError) -> str:
+    """Safely extract a short error code/message from a Feishu HTTPError without leaking large bodies."""
+    try:
+        raw = exc.read().decode("utf-8", "replace")[:400].strip()
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            code = parsed.get("code")
+            msg = str(parsed.get("msg") or parsed.get("message") or "").strip()
+            msg = re.sub(r"\s+", " ", msg)[:80]
+            if code is not None or msg:
+                return f"code={code} msg={msg}".strip()
+    except Exception:
+        pass
+    compact = re.sub(r"\s+", " ", raw)[:100]
+    return compact
+
+
+def _require_cloud_credentials() -> tuple[str, str]:
+    app_id = (os.environ.get("FEISHU_APP_ID") or "").strip()
+    app_secret = (os.environ.get("FEISHU_APP_SECRET") or "").strip()
+    missing = []
+    if not app_id:
+        missing.append("FEISHU_APP_ID")
+    if not app_secret:
+        missing.append("FEISHU_APP_SECRET")
+    if missing:
+        raise RuntimeError(f"Missing required Feishu cloud_api credentials: {', '.join(missing)}")
+    return app_id, app_secret
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -53,7 +107,9 @@ def _feishu_get_tenant_token(app_id: str, app_secret: str, timeout: int = 20) ->
             if exc.code in RETRYABLE_HTTP_CODES and attempt < 2:
                 time.sleep(1.5 * (2**attempt))
                 continue
-            raise RuntimeError(f"Feishu token HTTP {exc.code}") from exc
+            detail = _read_http_error_summary(exc)
+            suffix = f" ({detail})" if detail else ""
+            raise RuntimeError(f"Feishu token HTTP {exc.code}{suffix}") from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             last_exc = exc
             if attempt < 2:
@@ -97,14 +153,16 @@ def _feishu_upload_file(token: str, pdf_path: Path, timeout: int = 60) -> str:
                 data = json.loads(resp.read().decode("utf-8"))
             file_key = (data.get("data") or {}).get("file_key")
             if data.get("code") != 0 or not file_key:
-                raise RuntimeError(f"Feishu file upload failed: {data}")
+                raise RuntimeError(f"Feishu file upload failed: code={data.get('code')} msg={data.get('msg')}")
             return str(file_key)
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if exc.code in RETRYABLE_HTTP_CODES and attempt < 2:
                 time.sleep(1.5 * (2**attempt))
                 continue
-            raise RuntimeError(f"Feishu file upload HTTP {exc.code}") from exc
+            detail = _read_http_error_summary(exc)
+            suffix = f" ({detail})" if detail else ""
+            raise RuntimeError(f"Feishu file upload HTTP {exc.code}{suffix}") from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             last_exc = exc
             if attempt < 2:
@@ -139,11 +197,16 @@ def _feishu_send_message(
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = _read_http_error_summary(exc)
+        suffix = f" ({detail})" if detail else ""
+        raise RuntimeError(f"Feishu message send HTTP {exc.code}{suffix}") from exc
     msg_id = (data.get("data") or {}).get("message_id")
     if data.get("code") != 0 or not msg_id:
-        raise RuntimeError(f"Feishu message send failed: {data}")
+        raise RuntimeError(f"Feishu message send failed: code={data.get('code')} msg={data.get('msg')}")
     return str(msg_id)
 
 
@@ -227,7 +290,15 @@ def _resolve_mode() -> str:
 
 def _lark_cli_send(args: list[str], cwd: Path) -> dict[str, Any]:
     cmd = ["lark-cli", "im", "+messages-send", "--as", "bot", "--json", *args]
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=child_env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"lark-cli failed ({proc.returncode}): {proc.stderr or proc.stdout}")
     return json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {"raw": proc.stdout.strip()}
@@ -250,21 +321,36 @@ def push_edition_to_feishu(
     pdf_path = Path(pdf_path).resolve()
     if not pdf_path.is_file():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
+    pdf_bytes = pdf_path.stat().st_size
+    if pdf_bytes > MAX_FEISHU_PDF_BYTES:
+        raise RuntimeError(
+            f"PDF size ({pdf_bytes} bytes) exceeds Feishu upload safety limit ({MAX_FEISHU_PDF_BYTES} bytes)."
+        )
 
     mode = _resolve_mode()
     summary_md = build_summary_markdown(edition_date, articles)
-    card_key = f"dai-{edition_id}-card"[:50]
-    pdf_key = f"dai-{edition_id}-pdf"[:50]
+    card_key = _build_idempotency_key(edition_id, "card")
+    pdf_key = _build_idempotency_key(edition_id, "pdf")
 
     results: dict[str, Any] = {"mode": mode, "dry_run": dry_run, "card": None, "pdf": None}
     allow_card, card_reason = db.should_send_part(edition_id, "card")
     allow_pdf, pdf_reason = db.should_send_part(edition_id, "pdf")
     token = ""
     if not dry_run and mode == "cloud_api" and (allow_card or allow_pdf):
-        token = _feishu_get_tenant_token(
-            os.environ["FEISHU_APP_ID"].strip(),
-            os.environ["FEISHU_APP_SECRET"].strip(),
-        )
+        app_id, app_secret = _require_cloud_credentials()
+        token = _feishu_get_tenant_token(app_id, app_secret)
+
+    # Upload PDF FIRST in cloud_api mode so upload failure/timeout never leaves an orphan card
+    # and upload timeouts mark pdf as 'failed' (safe to retry) rather than 'unknown'.
+    uploaded_file_key = ""
+    if not dry_run and mode == "cloud_api" and allow_pdf:
+        try:
+            uploaded_file_key = _feishu_upload_file(token, pdf_path)
+        except Exception as exc:
+            db.upsert_delivery(
+                edition_id=edition_id, part="pdf", idempotency_key=pdf_key, status="failed", error=str(exc)
+            )
+            raise
 
     # Part 1: Summary card
     if not allow_card:
@@ -311,13 +397,19 @@ def push_edition_to_feishu(
             "dry_run": True,
             "idempotency_key": pdf_key,
             "relative_file": f"./{pdf_path.name}",
-            "bytes": pdf_path.stat().st_size,
+            "bytes": pdf_bytes,
         }
     else:
-        db.upsert_delivery(edition_id=edition_id, part="pdf", idempotency_key=pdf_key, status="sending")
+        db.upsert_delivery(
+            edition_id=edition_id,
+            part="pdf",
+            idempotency_key=pdf_key,
+            status="sending",
+            file_key=uploaded_file_key,
+        )
         try:
             if mode == "cloud_api":
-                fkey = _feishu_upload_file(token, pdf_path)
+                fkey = uploaded_file_key
                 msg_id = _feishu_send_message(
                     token, target_open_id, msg_type="file", content_obj={"file_key": fkey}, idempotency_key=pdf_key
                 )
@@ -341,7 +433,12 @@ def push_edition_to_feishu(
         except Exception as exc:
             status = "unknown" if _is_timeout_error(exc) else "failed"
             db.upsert_delivery(
-                edition_id=edition_id, part="pdf", idempotency_key=pdf_key, status=status, error=str(exc)
+                edition_id=edition_id,
+                part="pdf",
+                idempotency_key=pdf_key,
+                status=status,
+                file_key=uploaded_file_key,
+                error=str(exc),
             )
             raise
 
@@ -354,12 +451,14 @@ def send_feishu_notice(title: str, body_md: str, *, open_id: str | None = None, 
     if not target_open_id:
         return
     mode = _resolve_mode()
-    key = (idempotency_key or f"dai-notice-{uuid.uuid4().hex[:12]}")[:50]
+    if idempotency_key and len(idempotency_key) > 50:
+        digest = hashlib.sha1(idempotency_key.encode("utf-8")).hexdigest()[:8]
+        key = f"{idempotency_key[:41].rstrip('-')}-{digest}"[:50]
+    else:
+        key = (idempotency_key or f"dai-notice-{uuid.uuid4().hex[:12]}")[:50]
     if mode == "cloud_api":
-        token = _feishu_get_tenant_token(
-            os.environ["FEISHU_APP_ID"].strip(),
-            os.environ["FEISHU_APP_SECRET"].strip(),
-        )
+        app_id, app_secret = _require_cloud_credentials()
+        token = _feishu_get_tenant_token(app_id, app_secret)
         card = {
             "schema": "2.0",
             "header": {"title": {"tag": "plain_text", "content": title}, "template": "orange"},

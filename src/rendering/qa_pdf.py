@@ -13,7 +13,7 @@ import pypdfium2 as pdfium
 
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
-CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+CJK_RE = re.compile(r"[\u4e00-\u9fff\u2f00-\u2fdf]")
 GARBLED_PATTERNS = [
     "\ufffd",
     "□",
@@ -23,9 +23,16 @@ GARBLED_PATTERNS = [
 ]
 
 
-def check_text_integrity(text: str) -> list[str]:
+def check_text_integrity(
+    text: str,
+    *,
+    allowed_markers: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    allowed = set(allowed_markers or ())
     issues: list[str] = []
     for pat in GARBLED_PATTERNS:
+        if pat in allowed:
+            continue
         if pat in text:
             issues.append(f"garbled_marker:{pat!r}")
     return issues
@@ -58,6 +65,8 @@ def run_pdf_qa(
     render_preview_dir: Path | None = None,
     sample_pages: list[int] | None = None,
     min_cjk_chars: int = 100,
+    min_body_cjk_chars: int | None = None,
+    allowed_markers: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Verify Chinese text integrity, page count, non-empty pages, and export PNG previews via pypdfium2."""
     pdf_path = Path(pdf_path)
@@ -66,6 +75,7 @@ def run_pdf_qa(
 
     errors: list[str] = []
     warnings: list[str] = []
+    allowed_set = set(allowed_markers or ())
 
     reader = pypdf.PdfReader(str(pdf_path))
     num_pages = len(reader.pages)
@@ -74,6 +84,7 @@ def run_pdf_qa(
 
     page_stats: list[dict[str, Any]] = []
     total_cjk = 0
+    body_cjk = 0
     total_chars = 0
 
     with pdfplumber.open(str(pdf_path)) as doc:
@@ -81,8 +92,10 @@ def run_pdf_qa(
             txt = page.extract_text() or ""
             cjk = len(CJK_RE.findall(txt))
             total_cjk += cjk
+            if idx >= 2:
+                body_cjk += cjk
             total_chars += len(txt)
-            garb = check_text_integrity(txt)
+            garb = check_text_integrity(txt, allowed_markers=allowed_set)
             if garb:
                 errors.append(f"page_{idx}:{','.join(garb)}")
             if len(txt.strip()) < 40 and not page.images:
@@ -99,6 +112,17 @@ def run_pdf_qa(
 
     if total_cjk < min_cjk_chars:
         errors.append(f"low_cjk_count:{total_cjk}<{min_cjk_chars}")
+
+    if num_pages >= 2:
+        if min_body_cjk_chars is not None:
+            body_threshold = min_body_cjk_chars
+        elif min_cjk_chars > 0:
+            per_page_floor = 25 if min_cjk_chars >= 100 else 0
+            body_threshold = max(min_cjk_chars, (num_pages - 1) * per_page_floor)
+        else:
+            body_threshold = 0
+        if body_cjk < body_threshold:
+            errors.append(f"low_body_cjk_count:{body_cjk}<{body_threshold}")
 
     # Render representative pages to PNG via pure-D-drive pypdfium2
     rendered_pngs: list[str] = []
@@ -133,6 +157,7 @@ def run_pdf_qa(
         "num_pages": num_pages,
         "total_chars": total_chars,
         "total_cjk": total_cjk,
+        "body_cjk": body_cjk,
         "errors": errors,
         "warnings": warnings,
         "sample_pages": chosen_pages,

@@ -60,6 +60,28 @@ def compute_content_hash(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def sanitize_error_for_ledger(error: str | None, max_len: int = 120) -> str:
+    """Reduce delivery error text to a safe short summary (<=120 chars, no JSON bodies or secrets)."""
+    raw = re.sub(r"\s+", " ", str(error or "")).strip()
+    if not raw:
+        return ""
+    code_match = re.search(r"""['"]code['"]\s*:\s*(-?\d+)""", raw)
+    cleaned = re.split(r"[\{\[]", raw, maxsplit=1)[0].strip().rstrip(":,; -")
+    if code_match and f"code={code_match.group(1)}" not in cleaned:
+        cleaned = f"{cleaned} (code={code_match.group(1)})" if cleaned else f"error code={code_match.group(1)}"
+    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [redacted]", cleaned)
+    cleaned = re.sub(
+        r"(?i)\b(?:app_?secret|api_?key|access_?token|tenant_?access_?token|token|secret|password|authorization)\b\s*[:=]?\s*\S*",
+        "[redacted]",
+        cleaned,
+    )
+    cleaned = re.sub(r"\b(?:sk|t|cli|sec)-[A-Za-z0-9._-]{6,}\b", "[redacted]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned
+
+
 class WorkflowDB:
     """Lightweight SQLite store with JSON ledger import/export for GitHub Actions."""
 
@@ -238,6 +260,45 @@ class WorkflowDB:
         ).fetchone()
         return dict(row) if row else None
 
+    def has_any_delivery(self, edition_id: str, channel: str = "feishu") -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM deliveries WHERE edition_id = ? AND channel = ? LIMIT 1",
+            (edition_id, channel),
+        ).fetchone()
+        return row is not None
+
+    def reset_delivery(
+        self,
+        edition_id: str,
+        part: str | None = None,
+        channel: str = "feishu",
+    ) -> int:
+        """Safely reset non-sent (e.g. unknown/sending) delivery rows to failed so retry is unblocked."""
+        now = utc_now_iso()
+        norm_part = (part or "").strip().lower()
+        if norm_part in {"", "all"}:
+            cur = self.conn.execute(
+                """
+                UPDATE deliveries
+                SET status = 'failed', error = 'manual_reset', updated_at = ?
+                WHERE edition_id = ? AND channel = ? AND status != 'sent'
+                """,
+                (now, edition_id, channel),
+            )
+        elif norm_part in {"card", "pdf"}:
+            cur = self.conn.execute(
+                """
+                UPDATE deliveries
+                SET status = 'failed', error = 'manual_reset', updated_at = ?
+                WHERE edition_id = ? AND part = ? AND channel = ? AND status != 'sent'
+                """,
+                (now, edition_id, norm_part, channel),
+            )
+        else:
+            raise ValueError(f"Invalid delivery part: {part!r} (expected card, pdf, or all)")
+        self.conn.commit()
+        return int(cur.rowcount)
+
     def upsert_delivery(
         self,
         *,
@@ -322,33 +383,63 @@ class WorkflowDB:
         self.conn.commit()
 
     # ---- Stateless JSON ledger sync (safe to commit to GitHub, zero article bodies/secrets) ----
-    def export_ledger(self, ledger_path: Path, max_rows: int = 500) -> None:
+    def export_ledger(self, ledger_path: Path, max_rows: int = 500) -> bool:
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        seen = [
+        seen_out = [
             dict(r)
             for r in self.conn.execute(
                 """
                 SELECT tweet_id, article_id, canonical_url, content_hash, title,
                        author_handle, category, score, status, edition_id, published_at, seen_at
-                FROM seen_articles
-                ORDER BY id DESC LIMIT ?
+                FROM (
+                    SELECT id, tweet_id, article_id, canonical_url, content_hash, title,
+                           author_handle, category, score, status, edition_id, published_at, seen_at
+                    FROM seen_articles
+                    ORDER BY CASE WHEN status = 'delivered' THEN 0 ELSE 1 END ASC, id DESC
+                    LIMIT ?
+                )
+                ORDER BY id ASC
                 """,
                 (max_rows,),
             ).fetchall()
         ]
-        deliveries = [
+        deliveries_raw = [
             dict(r)
             for r in self.conn.execute(
-                "SELECT * FROM deliveries ORDER BY updated_at DESC LIMIT ?", (max_rows,)
+                """
+                SELECT * FROM deliveries
+                ORDER BY updated_at DESC, edition_id DESC, part DESC, channel DESC
+                LIMIT ?
+                """,
+                (max_rows,),
             ).fetchall()
         ]
+        deliveries_out: list[dict[str, Any]] = []
+        for d in reversed(deliveries_raw):
+            d["error"] = sanitize_error_for_ledger(d.get("error"))
+            deliveries_out.append(d)
+
+        if ledger_path.is_file():
+            try:
+                existing = json.loads(ledger_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("schema_version") == 1
+                    and existing.get("seen_articles") == seen_out
+                    and existing.get("deliveries") == deliveries_out
+                ):
+                    return False
+            except Exception:
+                pass
+
         payload = {
             "schema_version": 1,
             "exported_at": utc_now_iso(),
-            "seen_articles": list(reversed(seen)),
-            "deliveries": list(reversed(deliveries)),
+            "seen_articles": seen_out,
+            "deliveries": deliveries_out,
         }
         ledger_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return True
 
     def import_ledger(self, ledger_path: Path) -> int:
         if not ledger_path.is_file():
@@ -397,16 +488,28 @@ class WorkflowDB:
         for d in payload.get("deliveries", []):
             self.conn.execute(
                 """
-                INSERT OR IGNORE INTO deliveries (
+                INSERT INTO deliveries (
                     edition_id, part, channel, idempotency_key, status,
                     message_id, file_key, error, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(edition_id, part, channel) DO UPDATE SET
+                    idempotency_key = excluded.idempotency_key,
+                    status = excluded.status,
+                    message_id = CASE WHEN excluded.message_id != '' THEN excluded.message_id ELSE deliveries.message_id END,
+                    file_key = CASE WHEN excluded.file_key != '' THEN excluded.file_key ELSE deliveries.file_key END,
+                    error = excluded.error,
+                    updated_at = excluded.updated_at
+                WHERE NOT (deliveries.status = 'sent' AND excluded.status != 'sent')
+                  AND (
+                      excluded.updated_at >= deliveries.updated_at
+                      OR (excluded.status = 'sent' AND deliveries.status != 'sent')
+                  )
                 """,
                 (
                     d["edition_id"],
                     d["part"],
                     d.get("channel") or "feishu",
-                    d["idempotency_key"],
+                    str(d["idempotency_key"])[:50],
                     d["status"],
                     d.get("message_id") or "",
                     d.get("file_key") or "",

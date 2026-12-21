@@ -90,22 +90,43 @@ def _batch_author_queries(authors: list[str], since_date: str, min_faves: int) -
     return queries
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        if isinstance(val, str):
+            cleaned = val.strip().replace(",", "")
+            if not cleaned:
+                return default
+            return int(float(cleaned))
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _normalize_candidate(tw: dict[str, Any], origin: str) -> dict[str, Any]:
-    author = tw.get("author") or {}
-    tid = str(tw.get("id") or "")
-    handle = author.get("userName") or author.get("screen_name") or ""
-    url = tw.get("url") or (f"https://x.com/{handle or 'i'}/status/{tid}" if tid else "")
+    author = tw.get("author") if isinstance(tw.get("author"), dict) else {}
+    tid = str(tw.get("id") or "").strip()
+    handle = str(author.get("userName") or author.get("screen_name") or "").strip()
+    url = str(tw.get("url") or (f"https://x.com/{handle or 'i'}/status/{tid}" if tid else "")).strip()
+    text = str(tw.get("text") or "")
+    has_article = bool(
+        (isinstance(tw.get("article"), dict) and tw["article"].get("title"))
+        or "x.com/i/article/" in text.lower()
+        or "twitter.com/i/article/" in text.lower()
+    )
     return {
         "tweet_id": tid,
         "url": url,
-        "author_name": author.get("name") or "",
+        "author_name": str(author.get("name") or ""),
         "author_handle": handle,
-        "text": tw.get("text") or "",
-        "created_at": tw.get("createdAt") or tw.get("created_at") or "",
-        "likes": int(tw.get("likeCount") or tw.get("likes") or 0),
-        "bookmarks": int(tw.get("bookmarkCount") or tw.get("bookmarks") or 0),
-        "retweets": int(tw.get("retweetCount") or tw.get("retweets") or 0),
-        "views": int(tw.get("viewCount") or tw.get("views") or 0),
+        "text": text,
+        "created_at": str(tw.get("createdAt") or tw.get("created_at") or ""),
+        "likes": _safe_int(tw.get("likeCount") if tw.get("likeCount") is not None else tw.get("likes")),
+        "bookmarks": _safe_int(tw.get("bookmarkCount") if tw.get("bookmarkCount") is not None else tw.get("bookmarks")),
+        "retweets": _safe_int(tw.get("retweetCount") if tw.get("retweetCount") is not None else tw.get("retweets")),
+        "views": _safe_int(tw.get("viewCount") if tw.get("viewCount") is not None else tw.get("views")),
+        "has_article": has_article,
         "discovery_origin": origin,
     }
 
@@ -125,18 +146,19 @@ def discover_via_twitterapi_io(
     hours = int(lookback_hours or opts.get("lookback_hours") or 36)
     min_faves = int(opts.get("min_faves") or 80)
     budget_cap = int(opts.get("max_candidates_per_run") or 300)
-    since_date = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)).strftime("%Y-%m-%d")
+    since_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)).strftime("%Y-%m-%d_%H:%M:%S_UTC")
 
     all_queries: list[tuple[str, str]] = []
     for q in sources_cfg.get("article_search_queries") or []:
-        all_queries.append(("x_article_search", f"{q} since:{since_date}"))
-    for q in _batch_author_queries(sources_cfg.get("curated_authors") or [], since_date, min_faves):
+        all_queries.append(("x_article_search", f"{q} since:{since_ts}"))
+    for q in _batch_author_queries(sources_cfg.get("curated_authors") or [], since_ts, min_faves):
         all_queries.append(("curated_authors", q))
 
     seen_ids: set[str] = set()
     candidates: list[dict[str, Any]] = []
     query_errors: list[str] = []
     succeeded_queries = 0
+    requests_made = 0
 
     for origin, query in all_queries:
         if len(candidates) >= budget_cap:
@@ -150,10 +172,19 @@ def discover_via_twitterapi_io(
                 if cursor:
                     params["cursor"] = cursor
                 url = f"{API_BASE}/twitter/tweet/advanced_search?{urllib.parse.urlencode(params)}"
+                if requests_made > 0:
+                    time.sleep(0.3)
+                requests_made += 1
                 data = _http_get_json(url, key)
                 tweets = data.get("tweets") or []
                 for tw in tweets:
-                    cand = _normalize_candidate(tw, origin)
+                    if not isinstance(tw, dict):
+                        continue
+                    try:
+                        cand = _normalize_candidate(tw, origin)
+                    except Exception as norm_err:
+                        print(f"[WARN] TwitterAPI.io candidate skipped ({origin}): {norm_err}", file=sys.stderr)
+                        continue
                     tid = cand["tweet_id"]
                     if tid and tid not in seen_ids:
                         seen_ids.add(tid)

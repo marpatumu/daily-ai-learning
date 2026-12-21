@@ -27,13 +27,44 @@ ENGAGEMENT_BAIT_PATTERNS = [
 ]
 
 
+def _parse_bool(val: Any) -> bool:
+    """Strictly parse boolean flags from LLM JSON (string 'false'/'0'/'no' -> False)."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in {"false", "0", "no", "n", "off", "none", "null", ""}:
+            return False
+        if s in {"true", "1", "yes", "y", "on"}:
+            return True
+        return False
+    return bool(val)
+
+
+def _parse_json_object(content: Any) -> dict[str, Any]:
+    """Parse LLM JSON object robustly (handles None, ```json fences, and non-dict guards)."""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("OpenAI scorer returned empty or null content")
+    raw = content.strip()
+    m = re.match(r"^```(?:json)?\s*\r?\n?(.*?)\r?\n?```$", raw, re.S | re.I)
+    if m:
+        raw = m.group(1).strip()
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"OpenAI scorer returned non-dict JSON: {type(parsed).__name__}")
+    return parsed
+
+
 def rule_prefilter(doc: dict[str, Any]) -> tuple[bool, str]:
     """Fast deterministic rejection of clickbait, thin posts, and empty extracts."""
     meta = doc.get("meta") or {}
     blocks = doc.get("blocks") or []
     source_type = meta.get("source_type") or "tweet"
     word_count = int(meta.get("word_count") or 0)
-    full_text = "\n".join(b.get("plain_text") or b.get("text") or "" for b in blocks[:25])
+    sampled_blocks = blocks if len(blocks) <= 35 else (blocks[:25] + blocks[-10:])
+    full_text = "\n".join(b.get("plain_text") or b.get("text") or "" for b in sampled_blocks)
 
     for pat in ENGAGEMENT_BAIT_PATTERNS:
         if re.search(pat, full_text, re.I):
@@ -158,8 +189,8 @@ def _openai_chat_json(
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            return json.loads(content)
+            content = data["choices"][0]["message"].get("content")
+            return _parse_json_object(content)
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
@@ -172,7 +203,7 @@ def _openai_chat_json(
                 last_exc = RuntimeError(f"OpenAI scorer HTTP {exc.code}: {err_body}")
                 continue
             raise RuntimeError(f"OpenAI scorer HTTP {exc.code}: {err_body}") from exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError) as exc:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, ValueError, TypeError) as exc:
             last_exc = exc
             if attempt < max_retries:
                 time.sleep(_retry_delay(attempt, base_backoff))
@@ -233,8 +264,9 @@ def score_candidates_with_openai(
         "请对候选英文/中文 AI 文章进行严格证据式百分制打分，禁止仅凭作者名气或高点赞给高分。\n"
         "评分维度总分 100：技术深度与信息密度(25)、一手证据与可信度(20)、可学习性与清晰度(15)、"
         "实战或理论启发(15)、与AI深度学习匹配度(15)、相对近期已读内容的新颖增量(10)。\n"
-        "请准确判定文章所属栏目 category（theory=原理与理论 | frontier=前沿与洞察 | engineering=工程与实战），"
-        "并在评估新颖增量时参考过去 14 天已推栏目比例 category_balance_14d，但绝不可为了凑栏目给低质量文章放水。\n"
+        "请仅依据文章主题内容准确判定所属栏目 category（theory=原理与理论 | frontier=前沿与洞察 | engineering=工程与实战）；"
+        "total_score 必须完全基于文章本身客观质量与相对 recent_delivered_14d 的内容新颖度独立打分，"
+        "禁止因栏目比例或配额人为加减分（14 天栏目轮换由下游代码统一加权控制）。\n"
         "必须为每篇提供：category (theory | frontier | engineering)、total_score (0-100)、"
         "is_semantic_duplicate (bool)、evidence_quote (引用原文关键片段证明价值)、reason_zh (中文推荐/淘汰理由)。\n"
         '严格返回 JSON 对象：{"evaluations": [{"idx": 0, "category": "engineering", "total_score": 88, '
@@ -256,26 +288,46 @@ def score_candidates_with_openai(
         api_key=key,
         base_url=endpoint,
     )
-    evals = {int(e["idx"]): e for e in result.get("evaluations", []) if "idx" in e}
-    if evals:
-        summary_log = sorted(
-            [
-                (
-                    docs[i]["meta"].get("tweet_id", ""),
-                    float(ev.get("total_score", 0)),
-                    ev.get("category", "?"),
-                    bool(ev.get("is_semantic_duplicate")),
-                    (docs[i]["meta"].get("title") or "")[:45],
-                )
-                for i, ev in evals.items()
-                if 0 <= i < len(docs)
-            ],
-            key=lambda x: x[1],
-            reverse=True,
+    raw_evals = result.get("evaluations")
+    if not isinstance(raw_evals, list):
+        raw_evals = []
+    evals: dict[int, dict[str, Any]] = {}
+    for e in raw_evals:
+        if not isinstance(e, dict) or "idx" not in e:
+            continue
+        try:
+            idx_val = int(e["idx"])
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx_val < len(docs):
+            evals[idx_val] = e
+
+    if docs and not evals:
+        raise RuntimeError(
+            f"Scorer returned 0 valid evaluations for {len(docs)} candidates (raw keys={list(result.keys())})"
         )
-        print(f"[INFO] Scorer evaluated {len(evals)}/{len(docs)}; top={summary_log[:5]}", file=sys.stderr)
-    else:
-        print(f"[WARN] Scorer returned 0 evaluations; raw keys={list(result.keys())}", file=sys.stderr)
+
+    def _safe_score(ev: dict[str, Any]) -> float:
+        try:
+            return float(ev.get("total_score", 0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    summary_log = sorted(
+        [
+            (
+                docs[i]["meta"].get("tweet_id", ""),
+                _safe_score(ev),
+                ev.get("category", "?"),
+                _parse_bool(ev.get("is_semantic_duplicate")),
+                (docs[i]["meta"].get("title") or "")[:45],
+            )
+            for i, ev in evals.items()
+        ],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    print(f"[INFO] Scorer evaluated {len(evals)}/{len(docs)}; top={summary_log[:5]}", file=sys.stderr)
 
     min_score = float(preferences.get("min_quality_score", 80))
     total_recent = int(balance["total_recent"])
@@ -289,9 +341,9 @@ def score_candidates_with_openai(
         ev = evals.get(idx)
         if not ev:
             continue
-        if ev.get("is_semantic_duplicate"):
+        if _parse_bool(ev.get("is_semantic_duplicate")):
             continue
-        score = float(ev.get("total_score", 0))
+        score = _safe_score(ev)
         if score < min_score:
             continue
 

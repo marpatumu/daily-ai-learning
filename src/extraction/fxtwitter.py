@@ -15,6 +15,20 @@ from src.storage.db import compute_content_hash, normalize_url
 
 USER_AGENT = "daily-ai-learning/1.0 (+https://github.com)"
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+NON_CJK_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’_-][A-Za-z0-9]+)*")
+
+
+def estimate_word_count(text: str) -> int:
+    """Count English words plus CJK characters normalized by 1.6 for Chinese long-form compatibility."""
+    if not text:
+        return 0
+    cjk_count = len(CJK_CHAR_RE.findall(text))
+    if cjk_count == 0:
+        return len(text.split())
+    stripped = CJK_CHAR_RE.sub(" ", text)
+    en_words = len(NON_CJK_WORD_RE.findall(stripped))
+    return en_words + round(cjk_count / 1.6)
 
 BLOCK_TYPE_MAP = {
     "header-one": "h1",
@@ -138,7 +152,7 @@ def _apply_draftjs_inline_formatting(
 
     # Partition text at every boundary point so overlapping Bold+Link never corrupts markdown.
     cuts = sorted({0, len(text), *[s for s, _, _, _ in spans], *[e for _, e, _, _ in spans]})
-    out_parts: list[str] = []
+    raw_runs: list[tuple[str, bool, bool, bool, str]] = []
     for a, b in zip(cuts[:-1], cuts[1:]):
         seg = text[a:b]
         if not seg:
@@ -147,12 +161,23 @@ def _apply_draftjs_inline_formatting(
         active_italic = any(k == "ITALIC" and s <= a and e >= b for s, e, k, _ in spans)
         active_code = any(k == "CODE" and s <= a and e >= b for s, e, k, _ in spans)
         active_links = [p for s, e, k, p in spans if k == "LINK" and s <= a and e >= b]
+        link_url = active_links[0] if active_links else ""
+        style_key = (active_bold, active_italic, active_code, link_url)
+        if raw_runs and raw_runs[-1][1:] == style_key:
+            prev_seg = raw_runs[-1][0]
+            raw_runs[-1] = (prev_seg + seg, *style_key)
+        else:
+            raw_runs.append((seg, *style_key))
 
+    out_parts: list[str] = []
+    prev_plain_bold_end = False
+    for seg, active_bold, active_italic, active_code, link_url in raw_runs:
         # Preserve leading/trailing whitespace outside markdown markers to avoid broken ** text **.
         lead = seg[: len(seg) - len(seg.lstrip())]
         trail = seg[len(seg.rstrip()) :]
         core = seg.strip()
         if core:
+            is_plain_bold_only = active_bold and not active_italic and not active_code and not link_url
             if active_code:
                 core = f"`{core}`"
             else:
@@ -160,15 +185,26 @@ def _apply_draftjs_inline_formatting(
                     core = f"**{core}**"
                 if active_italic:
                     core = f"*{core}*"
-            if active_links:
-                core = f"[{core}]({active_links[0]})"
-            out_parts.append(f"{lead}{core}{trail}")
+            if link_url:
+                core = f"[{core}]({link_url})"
+            # Safely merge immediately adjacent synthetic bold-only spans (**a** + **b** -> **ab**)
+            # without touching *** or literal **** inside body text.
+            if (
+                is_plain_bold_only
+                and prev_plain_bold_end
+                and not lead
+                and out_parts
+                and out_parts[-1].endswith("**")
+            ):
+                out_parts[-1] = out_parts[-1][:-2] + core[2:] + trail
+            else:
+                out_parts.append(f"{lead}{core}{trail}")
+            prev_plain_bold_end = is_plain_bold_only and not trail
         else:
             out_parts.append(seg)
+            prev_plain_bold_end = False
 
     rendered = "".join(out_parts)
-    # Merge immediately adjacent identical bold spans like **a****b** -> **ab**
-    rendered = rendered.replace("****", "")
     return rendered, links_found
 
 
@@ -186,7 +222,9 @@ def _download_image(url: str, target_stem: Path, timeout: int = 25) -> str:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if not ctype.startswith("image/"):
+                        raise ValueError(f"Unexpected non-image Content-Type {ctype!r} for {url}")
                     guessed = mimetypes.guess_extension(ctype) if ctype else None
                     if guessed in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".jpe"} and ext == ".jpg":
                         dest = target_stem.with_suffix(".jpg" if guessed == ".jpe" else guessed)
@@ -398,7 +436,7 @@ def fxtwitter_to_ir(
             )
 
     plain_concat = "\n".join(b.get("plain_text") or b.get("text") or "" for b in blocks)
-    word_count = len(plain_concat.split())
+    word_count = estimate_word_count(plain_concat)
     external_urls = sorted(
         {
             u

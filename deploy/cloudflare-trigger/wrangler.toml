@@ -1,16 +1,27 @@
 # Cloudflare Workers 定时触发配置（用于 GitHub Private 仓库免费准点触发 daily-ai.yml）
+#
+# ==============================================================================
+# 【重要防双触发警告 — 启用前必读】
+# 在执行 `npx wrangler deploy` 启用本 Worker 定时触发之前，
+# 必须先注释掉 `.github/workflows/daily-ai.yml` 中的 `schedule:`（cron）段落！
+# 否则 Cloudflare Cron 与 GitHub Actions Cron 会在每日 23:35 UTC 同时触发两次，
+# 造成重复排队、无谓消耗 LLM / API 额度与 Actions 分钟数！
+# ==============================================================================
+#
 # 部署步骤：
-#   1. cd deploy/cloudflare-trigger
-#   2. npx wrangler login
-#   3. npx wrangler secret put GH_REPO   # 输入 "你的GitHub用户名/daily-ai-learning"
-#   4. npx wrangler secret put GH_PAT    # 输入带 Actions (Read & write) 权限的 Fine-grained PAT
-#   5. npx wrangler deploy
+#   1. 先注释 `.github/workflows/daily-ai.yml` 的 `schedule:` 段落并推送到 main
+#   2. cd deploy/cloudflare-trigger
+#   3. npx wrangler login
+#   4. npx wrangler secret put GH_REPO   # 输入 "marpatumu/daily-ai-learning"（或你的仓库全名）
+#   5. npx wrangler secret put GH_PAT    # 输入带 Actions (Read & write) 权限的 Fine-grained PAT
+#   6. npx wrangler deploy
 
 name = "daily-ai-cf-trigger"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 
 [triggers]
+# 【再次提醒】启用此处 cron 前务必先注释 `.github/workflows/daily-ai.yml` 里的 `schedule:`！
 # 23:35 UTC = 北京时间 07:35（预留 10-25 分钟云端渲染与推送耗时，约 07:45-08:00 送达飞书）
 crons = ["35 23 * * *"]
 

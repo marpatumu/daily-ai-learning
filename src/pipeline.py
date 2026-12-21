@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -53,6 +54,146 @@ INLINE_URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
 def beijing_today() -> str:
     bjt = dt.timezone(dt.timedelta(hours=8))
     return dt.datetime.now(bjt).strftime("%Y-%m-%d")
+
+
+def _beijing_hhmm() -> str:
+    bjt = dt.timezone(dt.timedelta(hours=8))
+    return dt.datetime.now(bjt).strftime("%H%M")
+
+
+def _clean_edition_tag(tag: str) -> str:
+    raw = (tag or "").strip()
+    if not raw:
+        return ""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-._")
+    return cleaned
+
+
+def _bucket_name_for_origin(origin: str) -> str:
+    org = (origin or "").strip().lower()
+    if org.startswith("bestblogs"):
+        return "bestblogs"
+    if org == "x_article_search":
+        return "x_article_search"
+    if org == "curated_authors":
+        return "curated_authors"
+    return "other"
+
+
+def _interleave_candidates_by_origin(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Round-robin interleave candidates across source buckets so curated authors & BestBlogs aren't starved."""
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "x_article_search": [],
+        "curated_authors": [],
+        "bestblogs": [],
+        "other": [],
+    }
+    for c in candidates:
+        buckets[_bucket_name_for_origin(str(c.get("discovery_origin") or ""))].append(c)
+
+    def _sort_key(c: dict[str, Any]) -> tuple[bool, int, int]:
+        def _to_int(v: Any) -> int:
+            try:
+                return int(v or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        return (bool(c.get("has_article")), _to_int(c.get("bookmarks")), _to_int(c.get("views")))
+
+    for b in buckets.values():
+        b.sort(key=_sort_key, reverse=True)
+
+    order = ["x_article_search", "curated_authors", "bestblogs", "other"]
+    merged: list[dict[str, Any]] = []
+    idx = 0
+    while True:
+        added_any = False
+        for name in order:
+            items = buckets[name]
+            if idx < len(items):
+                merged.append(items[idx])
+                added_any = True
+        if not added_any:
+            break
+        idx += 1
+    return merged
+
+
+def _hydrate_doc_images(doc: dict[str, Any], art_dir: Path) -> dict[str, Any]:
+    """Download cover and body images directly from already-extracted doc.json without re-fetching FxTwitter."""
+    assets_dir = art_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    meta = doc.get("meta") or {}
+    changed = False
+
+    cover_url = (meta.get("cover_image_url") or "").strip()
+    cover_rel = (meta.get("cover_image_path") or "").strip()
+    if cover_url and (not cover_rel or not (art_dir / cover_rel).is_file()):
+        try:
+            meta["cover_image_path"] = _download_image(cover_url, assets_dir / "cover")
+            changed = True
+        except Exception as exc:
+            print(f"[WARN] Cover image download failed for {meta.get('tweet_id')}: {exc}", file=sys.stderr)
+
+    img_counter = 0
+    for b in doc.get("blocks") or []:
+        if b.get("type") != "image":
+            continue
+        img_counter += 1
+        img_url = (b.get("image_url") or "").strip()
+        img_rel = (b.get("image_path") or "").strip()
+        if img_url and (not img_rel or not (art_dir / img_rel).is_file()):
+            try:
+                b["image_path"] = _download_image(img_url, assets_dir / f"img_{img_counter:02d}")
+                changed = True
+            except Exception as exc:
+                print(
+                    f"[WARN] Body image #{img_counter} download failed for {meta.get('tweet_id')}: {exc}",
+                    file=sys.stderr,
+                )
+
+    if changed:
+        art_dir.mkdir(parents=True, exist_ok=True)
+        (art_dir / "doc.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    return doc
+
+
+def _assert_no_blocked_delivery(push_res: dict[str, Any], edition_id: str) -> None:
+    """Raise if Feishu delivery returned blocked_unknown_state or blocked_in_flight."""
+    blocked: list[str] = []
+    for part in ("card", "pdf"):
+        info = push_res.get(part) or {}
+        reason = str(info.get("reason") or "")
+        if "blocked_unknown_state" in reason or "blocked_in_flight" in reason:
+            blocked.append(f"{part}:{reason}")
+    if blocked:
+        raise RuntimeError(f"Delivery blocked for edition {edition_id}: {', '.join(blocked)}")
+
+
+def _edition_fully_sent(db: WorkflowDB, edition_id: str) -> bool:
+    card_rec = db.get_delivery(edition_id, "card")
+    pdf_rec = db.get_delivery(edition_id, "pdf")
+    return bool(
+        card_rec
+        and pdf_rec
+        and card_rec.get("status") == "sent"
+        and pdf_rec.get("status") == "sent"
+    )
+
+
+def _alert_idempotency_key(edition_id: str, exc: BaseException) -> str:
+    err_hash = hashlib.sha1(f"{type(exc).__name__}:{exc}".encode("utf-8")).hexdigest()[:6]
+    bucket = int(time.time()) // 60
+    suffix = f"err-{bucket}-{err_hash}"
+    raw = f"dai-{edition_id}-{suffix}"
+    if len(raw) <= 50:
+        return raw
+    ed_hash = hashlib.sha1(edition_id.encode("utf-8")).hexdigest()[:6]
+    keep = max(0, 50 - len("dai-") - len(f"-{ed_hash}-{suffix}"))
+    body = edition_id[:keep].rstrip("-")
+    if body:
+        return f"dai-{body}-{ed_hash}-{suffix}"[:50]
+    return f"dai-{ed_hash}-{suffix}"[:50]
 
 
 def _ensure_isolated_temp() -> Path:
@@ -522,9 +663,35 @@ def render_and_qa_edition(
         capture_output=True,
         text=True,
         encoding="utf-8",
+        timeout=180,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"PDF render failed ({proc.returncode}): {proc.stderr or proc.stdout}")
+
+    render_info: dict[str, Any] = {}
+    raw_out = (proc.stdout or "").strip()
+    if raw_out:
+        for line in reversed(raw_out.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        render_info = parsed
+                        break
+                except Exception:
+                    continue
+    broken_images = render_info.get("broken_images") or []
+    total_images = int(render_info.get("images") or 0)
+    if isinstance(broken_images, list) and broken_images:
+        print(
+            f"[WARN] PDF render reported {len(broken_images)}/{total_images or '?'} broken image(s): {broken_images[:5]}",
+            file=sys.stderr,
+        )
+        if total_images > 0 and len(broken_images) >= total_images:
+            raise RuntimeError(
+                f"All {total_images} image(s) failed to load during PDF render: {broken_images[:5]}"
+            )
 
     qa_report = run_pdf_qa(pdf_path, render_preview_dir=qa_preview_dir, sample_pages=sample_pages)
     (edition_out_dir / "qa_report.json").write_text(
@@ -860,8 +1027,8 @@ def cmd_push(args: argparse.Namespace) -> int:
 
     db = WorkflowDB(DATA_DIR / "daily-ai.sqlite")
     ledger_path = STATE_DIR / "ledger.json"
-    db.import_ledger(ledger_path)
     try:
+        db.import_ledger(ledger_path)
         res = push_edition_to_feishu(
             db=db,
             edition_id=edition_id,
@@ -872,23 +1039,52 @@ def cmd_push(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
         )
         if not args.dry_run:
-            for a in articles:
-                m = a["meta"]
-                db.record_article(
-                    tweet_id=m.get("tweet_id") or "",
-                    article_id=m.get("article_id") or "",
-                    url=m.get("url") or "",
-                    content_hash=m.get("content_hash") or "",
-                    title=m.get("title") or "",
-                    author_handle=m.get("author_handle") or "",
-                    category=m.get("category") or "frontier",
-                    score=float((a.get("editorial") or {}).get("score") or 90),
-                    status="delivered",
-                    edition_id=edition_id,
-                    published_at=m.get("published_at") or "",
-                )
+            _assert_no_blocked_delivery(res, edition_id)
+            if _edition_fully_sent(db, edition_id):
+                for a in articles:
+                    m = a["meta"]
+                    db.record_article(
+                        tweet_id=m.get("tweet_id") or "",
+                        article_id=m.get("article_id") or "",
+                        url=m.get("url") or "",
+                        content_hash=m.get("content_hash") or "",
+                        title=m.get("title") or "",
+                        author_handle=m.get("author_handle") or "",
+                        category=m.get("category") or "frontier",
+                        score=float((a.get("editorial") or {}).get("score") or 90),
+                        status="delivered",
+                        edition_id=edition_id,
+                        published_at=m.get("published_at") or "",
+                    )
             db.export_ledger(ledger_path)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        db.close()
+    return 0
+
+
+def cmd_delivery_reset(args: argparse.Namespace) -> int:
+    """Safely reset unknown/sending delivery state to failed so manual retry can proceed."""
+    _ensure_isolated_temp()
+    load_all_configs()
+    db = WorkflowDB(DATA_DIR / "daily-ai.sqlite")
+    ledger_path = STATE_DIR / "ledger.json"
+    try:
+        db.import_ledger(ledger_path)
+        changed = db.reset_delivery(args.edition_id, part=args.part)
+        db.export_ledger(ledger_path)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "edition_id": args.edition_id,
+                    "part": args.part or "all",
+                    "rows_reset": changed,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     finally:
         db.close()
     return 0
@@ -903,15 +1099,58 @@ def cmd_run(args: argparse.Namespace) -> int:
     glossary = cfgs["glossary"]
 
     edition_date = args.date or beijing_today()
-    edition_id = edition_date
+    edition_tag = _clean_edition_tag(getattr(args, "edition_tag", "") or "")
+    edition_id = f"{edition_date}-{edition_tag}" if edition_tag else edition_date
     run_id = f"run-{edition_date}-{dt.datetime.now(dt.timezone.utc).strftime('%H%M%S')}"
     started = utc_now_iso()
 
     db = WorkflowDB(DATA_DIR / "daily-ai.sqlite")
     ledger_path = STATE_DIR / "ledger.json"
-    db.import_ledger(ledger_path)
 
     try:
+        db.import_ledger(ledger_path)
+
+        # Guard automatic scheduled runs before burning discovery/translation quota.
+        if not args.urls and not args.dry_run:
+            card_rec = db.get_delivery(edition_id, "card")
+            pdf_rec = db.get_delivery(edition_id, "pdf")
+            for part_name, rec in (("card", card_rec), ("pdf", pdf_rec)):
+                if rec and rec.get("status") in {"unknown", "sending"}:
+                    raise RuntimeError(
+                        f"Refusing automatic run for {edition_id}: {part_name} delivery is in "
+                        f"'{rec.get('status')}' state. Verify Feishu and run delivery-reset if needed."
+                    )
+            if (
+                card_rec
+                and pdf_rec
+                and card_rec.get("status") == "sent"
+                and pdf_rec.get("status") == "sent"
+            ):
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "status": "already_delivered_today",
+                            "edition_id": edition_id,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+        elif args.urls and not edition_tag and db.has_any_delivery(edition_id):
+            base_tag = f"extra-{_beijing_hhmm()}"
+            candidate_id = f"{edition_date}-{base_tag}"
+            suffix_idx = 2
+            while db.has_any_delivery(candidate_id):
+                candidate_id = f"{edition_date}-{base_tag}-{suffix_idx}"
+                suffix_idx += 1
+            edition_id = candidate_id
+            print(
+                f"[INFO] Manual add-on detected existing deliveries for {edition_date}; using edition_id={edition_id}",
+                file=sys.stderr,
+            )
+
         # 1. Discover candidates (explicit URLs override OR TwitterAPI.io + BestBlogs OR BestBlogs graceful fallback)
         candidates: list[dict[str, Any]] = []
         discovery_warnings: list[str] = []
@@ -945,13 +1184,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(f"[WARN] {warn}", file=sys.stderr)
                 candidates.extend(discover_via_bestblogs(sources_cfg, force=True))
 
-        # Deduplicate raw candidate IDs
+        # Deduplicate raw candidate IDs and interleave across discovery buckets to prevent starvation
         uniq: dict[str, dict[str, Any]] = {}
         for c in candidates:
             tid = c.get("tweet_id")
             if tid and tid not in uniq:
                 uniq[tid] = c
         cand_list = list(uniq.values())
+        if not args.urls:
+            cand_list = _interleave_candidates_by_origin(cand_list)
 
         # 2. Extract (text-only first for speed) + L1/L2/L3 dedup + rule prefilter
         articles_root = DATA_DIR / "articles" / edition_date
@@ -1011,13 +1252,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             for d in selected_docs:
                 tid = d["meta"]["tweet_id"]
                 editorial = d.get("editorial")
-                # Now download images ONLY for the winning selected article(s)
-                full_doc, full_dir = _extract_single_candidate(
-                    tid, articles_root, sources_cfg, download_images=True
-                )
+                adir = dir_by_tid[tid]
+                # Download images ONLY for the winning selected article(s) without re-fetching FxTwitter
+                full_doc = _hydrate_doc_images(d, adir)
                 if editorial:
                     full_doc["editorial"] = editorial
-                selected_pairs.append((full_doc, full_dir))
+                selected_pairs.append((full_doc, adir))
 
         if not selected_pairs:
             db.log_run(
@@ -1029,7 +1269,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 edition_id=edition_id,
                 notes=f"mode={discovery_mode}; No articles passed deduplication and quality threshold.",
             )
-            db.export_ledger(ledger_path)
+            if not args.dry_run:
+                db.export_ledger(ledger_path)
             if prefs.get("delivery", {}).get("send_empty_notice", True) and not args.dry_run:
                 send_feishu_notice(
                     f"每日 AI 研读｜{edition_date}（今日无达标深文）",
@@ -1058,7 +1299,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             translated_pairs.append((tr_doc, adir))
 
         # 5. Render PDF + Hard QA gate
-        edition_out_dir = OUTPUT_DIR / edition_date[:7] / edition_date
+        edition_out_dir = OUTPUT_DIR / edition_date[:7] / edition_id
         pdf_path, qa_report = render_and_qa_edition(
             edition_date=edition_date,
             articles_with_dirs=translated_pairs,
@@ -1077,21 +1318,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
 
         if not args.dry_run:
-            for d, _ in translated_pairs:
-                m = d["meta"]
-                db.record_article(
-                    tweet_id=m.get("tweet_id") or "",
-                    article_id=m.get("article_id") or "",
-                    url=m.get("url") or "",
-                    content_hash=m.get("content_hash") or "",
-                    title=m.get("title") or "",
-                    author_handle=m.get("author_handle") or "",
-                    category=m.get("category") or "frontier",
-                    score=float((d.get("editorial") or {}).get("score") or 90),
-                    status="delivered",
-                    edition_id=edition_id,
-                    published_at=m.get("published_at") or "",
-                )
+            _assert_no_blocked_delivery(push_res, edition_id)
+            if _edition_fully_sent(db, edition_id):
+                for d, _ in translated_pairs:
+                    m = d["meta"]
+                    db.record_article(
+                        tweet_id=m.get("tweet_id") or "",
+                        article_id=m.get("article_id") or "",
+                        url=m.get("url") or "",
+                        content_hash=m.get("content_hash") or "",
+                        title=m.get("title") or "",
+                        author_handle=m.get("author_handle") or "",
+                        category=m.get("category") or "frontier",
+                        score=float((d.get("editorial") or {}).get("score") or 90),
+                        status="delivered",
+                        edition_id=edition_id,
+                        published_at=m.get("published_at") or "",
+                    )
         db.log_run(
             run_id=run_id,
             started_at=started,
@@ -1101,11 +1344,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             edition_id=edition_id,
             notes=f"mode={discovery_mode}, pages={qa_report['num_pages']}, bytes={qa_report['bytes']}",
         )
-        db.export_ledger(ledger_path)
+        if not args.dry_run:
+            db.export_ledger(ledger_path)
         print(
             json.dumps(
                 {
                     "ok": True,
+                    "edition_id": edition_id,
                     "discovery_mode": discovery_mode,
                     "warnings": discovery_warnings,
                     "pdf": str(pdf_path),
@@ -1125,13 +1370,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             edition_id=edition_id,
             notes=str(exc)[:500],
         )
-        db.export_ledger(ledger_path)
+        if not args.dry_run:
+            db.export_ledger(ledger_path)
         if prefs.get("delivery", {}).get("send_error_alert", True) and not args.dry_run:
             try:
                 send_feishu_notice(
                     f"每日 AI 研读｜{edition_date} 运行告警",
                     f"今日工作流运行异常，已阻断推送，请检查日志：\n```\n{str(exc)[:400]}\n```",
-                    idempotency_key=f"dai-{edition_id}-err",
+                    idempotency_key=_alert_idempotency_key(edition_id, exc),
                 )
             except Exception:
                 pass
@@ -1150,6 +1396,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Full daily workflow (discover -> rank -> translate -> PDF -> QA -> Feishu)")
     p_run.add_argument("--date", default="", help="Edition date YYYY-MM-DD (default: Beijing today)")
+    p_run.add_argument("--edition-tag", default="", help="Optional suffix tag for edition_id (e.g. extra-1430)")
     p_run.add_argument("--urls", nargs="*", default=[], help="Optional explicit X URLs/IDs to bypass discovery")
     p_run.add_argument("--dry-run", action="store_true", help="Build & QA PDF without sending Feishu messages")
     p_run.set_defaults(func=cmd_run)
@@ -1171,6 +1418,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--open-id", default="", help="Override FEISHU_OPEN_ID")
     p_push.add_argument("--dry-run", action="store_true", help="Print payload without sending")
     p_push.set_defaults(func=cmd_push)
+
+    p_rst = sub.add_parser("delivery-reset", help="Reset non-sent (unknown/sending) delivery rows to failed for retry")
+    p_rst.add_argument("--edition-id", required=True, help="Target edition_id (e.g. 2026-12-21)")
+    p_rst.add_argument("--part", choices=["card", "pdf", "all"], default="all", help="Delivery part to reset")
+    p_rst.set_defaults(func=cmd_delivery_reset)
 
     return p
 

@@ -16,8 +16,13 @@ on:
         type: string
         required: false
         default: ""
+      edition_tag:
+        description: "可选：同日加餐短标签（仅字母、数字、连字符和下划线，1-24 字符；留空则自动）"
+        type: string
+        required: false
+        default: ""
       dry_run:
-        description: "仅生成并验收 PDF（上传调试 Artifact，不推送飞书且不写回账本）"
+        description: "仅生成并验收 PDF（上传 1 天调试 Artifact，不推送飞书且不写回账本）"
         type: boolean
         required: false
         default: false
@@ -45,6 +50,7 @@ jobs:
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_OPEN_ID: ${{ secrets.FEISHU_OPEN_ID }}
           INPUT_DATE: ${{ inputs.date }}
+          INPUT_EDITION_TAG: ${{ inputs.edition_tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
@@ -64,12 +70,12 @@ jobs:
           fi
 
           if [ "${#MISSING[@]}" -gt 0 ]; then
-            echo "::error::缺少必填 GitHub Actions Secrets: ${MISSING[*]}。请前往仓库 Settings -> Secrets and variables -> Actions 补齐后重试（已前置拦截，未消耗 OpenAI 额度）。"
+            echo "::error::缺少必填 GitHub Actions Secrets: ${MISSING[*]}。请前往仓库 Settings -> Secrets and variables -> Actions 补齐后重试（已前置拦截，未消耗 LLM 额度）。"
             exit 1
           fi
 
           if [ -z "${TWITTERAPI_IO_KEY:-}" ]; then
-            echo "::warning::未配置 TWITTERAPI_IO_KEY：本次将自动退回免费 BestBlogs.dev RSS 发现源（建议补充该 Secret 以启用精选博主池与全网高赞 X Articles 搜索）。"
+            echo "::notice::未配置 TWITTERAPI_IO_KEY：本次将自动使用免费 BestBlogs.dev RSS 发现源（如需启用精选博主池与全网高赞 X Articles 搜索，可补充该 Secret）。"
           else
             echo "Discovery source: TwitterAPI.io (primary) + BestBlogs.dev RSS (supplement)"
           fi
@@ -79,22 +85,28 @@ jobs:
             exit 1
           fi
 
-          echo "Pre-flight check passed (dry_run=${INPUT_DRY_RUN:-false})."
+          if [ -n "${INPUT_EDITION_TAG:-}" ] && ! [[ "${INPUT_EDITION_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$ ]]; then
+            echo "::error::输入参数 edition_tag 格式非法: '${INPUT_EDITION_TAG}'，仅允许字母、数字、连字符和下划线（1-24 字符）。"
+            exit 1
+          fi
+
+          echo "Pre-flight check passed (dry_run=${INPUT_DRY_RUN:-false}, edition_tag=${INPUT_EDITION_TAG:-<auto>})."
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: "pip"
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -119,8 +131,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install --no-save playwright
-          npx playwright install chromium --with-deps
+          npm install --no-save --no-package-lock playwright@1.66.1
+          npx --no-install playwright install chromium --with-deps
 
       - name: Run Daily AI Learning Pipeline (1 Monograph / Day)
         shell: bash
@@ -138,12 +150,16 @@ jobs:
           FEISHU_DELIVERY_MODE: cloud_api
           INPUT_URLS: ${{ inputs.urls }}
           INPUT_DATE: ${{ inputs.date }}
+          INPUT_EDITION_TAG: ${{ inputs.edition_tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           CMD=(python -m src.pipeline run)
           if [ -n "${INPUT_DATE:-}" ]; then
             CMD+=(--date "${INPUT_DATE}")
+          fi
+          if [ -n "${INPUT_EDITION_TAG:-}" ]; then
+            CMD+=(--edition-tag "${INPUT_EDITION_TAG}")
           fi
           if [ -n "${INPUT_URLS:-}" ]; then
             read -r -a URL_ARRAY <<< "${INPUT_URLS}"
@@ -154,29 +170,198 @@ jobs:
           fi
           "${CMD[@]}"
 
-      - name: Upload QA report & PDF artifact on dry-run (7d retention)
+      - name: Upload QA report & PDF artifact on dry-run (1d retention)
         if: always() && inputs.dry_run == true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: daily-ai-dry-run-output
           path: output/
-          retention-days: 7
+          retention-days: 1
           if-no-files-found: warn
 
       - name: Persist non-sensitive dedup & delivery ledger
-        if: always() && inputs.dry_run != true
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.dry_run != true) }}
         shell: bash
         env:
           TARGET_BRANCH: ${{ github.ref_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONUTF8: "1"
         run: |
           set -euo pipefail
-          if [ ! -f state/ledger.json ] || [ -z "$(git status --porcelain state/ledger.json)" ]; then
+          if [ ! -f state/ledger.json ] || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "No repository or state/ledger.json present; skipping ledger sync."
+            exit 0
+          fi
+          if [ -z "$(git status --porcelain state/ledger.json)" ]; then
             echo "No changes in state/ledger.json; skipping commit."
             exit 0
           fi
+
+          LOCAL_LEDGER="$(mktemp)"
+          trap 'rm -f "${LOCAL_LEDGER}"' EXIT
+          cp state/ledger.json "${LOCAL_LEDGER}"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/ledger.json
-          git commit -m "chore(ledger): sync daily dedup & delivery state [skip ci]"
-          git pull --rebase origin "${TARGET_BRANCH}"
-          git push origin "HEAD:${TARGET_BRANCH}"
+
+          AUTH_B64="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\r\n')"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_AUTH=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}")
+
+          for attempt in 1 2 3; do
+            if ! git "${GIT_AUTH[@]}" fetch --quiet origin "${TARGET_BRANCH}"; then
+              if [ "${attempt}" -lt 3 ]; then
+                SLEEP_SEC=$((2 ** attempt))
+                echo "::notice::git fetch failed on attempt ${attempt}/3; retrying in ${SLEEP_SEC}s..."
+                sleep "${SLEEP_SEC}"
+                continue
+              fi
+              echo "::error::Failed to fetch origin/${TARGET_BRANCH} after 3 attempts."
+              exit 1
+            fi
+
+            git reset --hard --quiet "origin/${TARGET_BRANCH}"
+
+            python - "${LOCAL_LEDGER}" "state/ledger.json" <<'PY'
+          import datetime as dt
+          import json
+          import sys
+          from pathlib import Path
+
+          local_path = Path(sys.argv[1])
+          remote_path = Path(sys.argv[2])
+
+          def load_ledger(path: Path) -> dict:
+              if not path.is_file():
+                  return {"schema_version": 1, "exported_at": "", "seen_articles": [], "deliveries": []}
+              data = json.loads(path.read_text(encoding="utf-8"))
+              if not isinstance(data, dict):
+                  return {"schema_version": 1, "exported_at": "", "seen_articles": [], "deliveries": []}
+              return data
+
+          def seen_key(row: dict) -> tuple:
+              tid = str(row.get("tweet_id") or "")
+              aid = str(row.get("article_id") or "")
+              eid = str(row.get("edition_id") or "")
+              st = str(row.get("status") or "delivered")
+              if tid or aid:
+                  return ("id", tid, aid, eid, st)
+              return ("fallback", str(row.get("canonical_url") or ""), str(row.get("content_hash") or ""), eid, st)
+
+          def delivery_key(row: dict) -> tuple:
+              return (
+                  str(row.get("edition_id") or ""),
+                  str(row.get("part") or ""),
+                  str(row.get("channel") or "feishu"),
+              )
+
+          def merge_delivery(remote_row: dict, local_row: dict) -> dict:
+              r_st = str(remote_row.get("status") or "")
+              l_st = str(local_row.get("status") or "")
+              if r_st == "sent" and l_st != "sent":
+                  winner, other = dict(remote_row), local_row
+              elif l_st == "sent" and r_st != "sent":
+                  winner, other = dict(local_row), remote_row
+              elif str(local_row.get("updated_at") or "") >= str(remote_row.get("updated_at") or ""):
+                  winner, other = dict(local_row), remote_row
+              else:
+                  winner, other = dict(remote_row), local_row
+              for field in ("message_id", "file_key"):
+                  if not winner.get(field) and other.get(field):
+                      winner[field] = other[field]
+              return winner
+
+          remote = load_ledger(remote_path)
+          local = load_ledger(local_path)
+
+          seen_map: dict[tuple, dict] = {}
+          for src in (remote.get("seen_articles") or [], local.get("seen_articles") or []):
+              for row in src:
+                  if not isinstance(row, dict):
+                      continue
+                  k = seen_key(row)
+                  prev = seen_map.get(k)
+                  if prev is None or str(row.get("seen_at") or "") >= str(prev.get("seen_at") or ""):
+                      seen_map[k] = dict(row)
+
+          def seen_sort_key(row: dict) -> tuple:
+              return (
+                  str(row.get("seen_at") or ""),
+                  str(row.get("edition_id") or ""),
+                  str(row.get("tweet_id") or ""),
+                  str(row.get("article_id") or ""),
+              )
+
+          merged_seen = sorted(seen_map.values(), key=seen_sort_key)
+          if len(merged_seen) > 500:
+              delivered = [r for r in merged_seen if r.get("status") == "delivered"]
+              others = [r for r in merged_seen if r.get("status") != "delivered"]
+              keep = delivered[-500:]
+              if len(keep) < 500:
+                  keep = others[-(500 - len(keep)):] + keep
+              merged_seen = sorted(keep, key=seen_sort_key)
+
+          deliv_map: dict[tuple, dict] = {}
+          for row in remote.get("deliveries") or []:
+              if isinstance(row, dict):
+                  deliv_map[delivery_key(row)] = dict(row)
+          for row in local.get("deliveries") or []:
+              if not isinstance(row, dict):
+                  continue
+              k = delivery_key(row)
+              deliv_map[k] = merge_delivery(deliv_map[k], row) if k in deliv_map else dict(row)
+
+          merged_deliveries = sorted(
+              deliv_map.values(),
+              key=lambda r: (
+                  str(r.get("updated_at") or ""),
+                  str(r.get("edition_id") or ""),
+                  str(r.get("part") or ""),
+                  str(r.get("channel") or "feishu"),
+              ),
+          )[-500:]
+
+          if (
+              merged_seen == (remote.get("seen_articles") or [])
+              and merged_deliveries == (remote.get("deliveries") or [])
+          ):
+              print("Merged ledger identical to remote; nothing to write.")
+              sys.exit(0)
+
+          exported_at = max(
+              str(remote.get("exported_at") or ""),
+              str(local.get("exported_at") or ""),
+              dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
+          )
+          merged = {
+              "schema_version": max(int(remote.get("schema_version") or 1), int(local.get("schema_version") or 1)),
+              "exported_at": exported_at,
+              "seen_articles": merged_seen,
+              "deliveries": merged_deliveries,
+          }
+          remote_path.parent.mkdir(parents=True, exist_ok=True)
+          remote_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"Merged ledger: seen_articles={len(merged_seen)}, deliveries={len(merged_deliveries)}")
+          PY
+
+            if [ -z "$(git status --porcelain state/ledger.json)" ]; then
+              echo "Merged state/ledger.json matches remote; skipping commit."
+              exit 0
+            fi
+
+            git add state/ledger.json
+            git commit -m "chore(ledger): sync daily dedup & delivery state [skip ci]"
+            if git "${GIT_AUTH[@]}" push origin "HEAD:refs/heads/${TARGET_BRANCH}"; then
+              echo "Ledger synced cleanly to ${TARGET_BRANCH} on attempt ${attempt}."
+              exit 0
+            fi
+
+            if [ "${attempt}" -lt 3 ]; then
+              SLEEP_SEC=$((2 ** attempt))
+              echo "::notice::Ledger push raced on attempt ${attempt}/3; retrying in ${SLEEP_SEC}s after refreshing remote HEAD..."
+              sleep "${SLEEP_SEC}"
+            fi
+          done
+
+          echo "::error::Failed to push merged state/ledger.json after 3 attempts."
+          exit 1

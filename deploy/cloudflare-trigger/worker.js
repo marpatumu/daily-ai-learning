@@ -12,6 +12,25 @@
  *   - GH_WORKFLOW: 工作流文件名，默认 "daily-ai.yml"
  */
 
+const MAX_RETRIES = 3;
+const BASE_BACKOFF_MS = 1000;
+const MAX_BACKOFF_MS = 15000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryDelayMs(res, attempt) {
+  const retryAfter = res.headers.get("Retry-After");
+  if (retryAfter) {
+    const secs = Number(retryAfter);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(Math.max(secs * 1000, BASE_BACKOFF_MS), MAX_BACKOFF_MS);
+    }
+  }
+  return Math.min(BASE_BACKOFF_MS * Math.pow(2, attempt), MAX_BACKOFF_MS);
+}
+
 async function triggerGithubWorkflow(env) {
   const pat = (env.GH_PAT || "").trim();
   const repo = (env.GH_REPO || "").trim();
@@ -23,31 +42,66 @@ async function triggerGithubWorkflow(env) {
   }
 
   const url = `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${pat}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "daily-ai-cf-trigger/1.0",
-      "Content-Type": "application/json",
+  const payload = JSON.stringify({
+    ref,
+    inputs: {
+      dry_run: "false",
     },
-    body: JSON.stringify({
-      ref,
-      inputs: {
-        dry_run: "false",
-      },
-    }),
   });
+  const headers = {
+    Authorization: `Bearer ${pat}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "daily-ai-cf-trigger/1.1",
+    "Content-Type": "application/json",
+  };
 
-  if (!res.ok) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    let res;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: payload,
+      });
+    } catch (networkErr) {
+      lastError = new Error(
+        `GitHub workflow_dispatch network error (attempt ${attempt + 1}/${MAX_RETRIES + 1}): ${networkErr?.message || networkErr}`
+      );
+      if (attempt < MAX_RETRIES) {
+        const delayMs = Math.min(BASE_BACKOFF_MS * Math.pow(2, attempt), MAX_BACKOFF_MS);
+        console.warn(`${lastError.message}; retrying in ${delayMs}ms...`);
+        await sleep(delayMs);
+        continue;
+      }
+      throw lastError;
+    }
+
+    if (res.ok) {
+      console.log(
+        `Dispatched ${repo}/${workflow}@${ref} successfully (HTTP ${res.status}, attempt ${attempt + 1}).`
+      );
+      return;
+    }
+
     const errBody = await res.text().catch(() => "");
-    throw new Error(
-      `GitHub workflow_dispatch failed (${res.status} ${res.statusText}): ${errBody.slice(0, 300)}`
+    const retryable = res.status === 429 || (res.status >= 500 && res.status <= 599);
+    lastError = new Error(
+      `GitHub workflow_dispatch failed (${res.status} ${res.statusText}, attempt ${attempt + 1}/${MAX_RETRIES + 1}): ${errBody.slice(0, 300)}`
     );
+
+    if (retryable && attempt < MAX_RETRIES) {
+      const delayMs = parseRetryDelayMs(res, attempt);
+      console.warn(`${lastError.message}; retrying in ${delayMs}ms...`);
+      await sleep(delayMs);
+      continue;
+    }
+
+    throw lastError;
   }
 
-  console.log(`Dispatched ${repo}/${workflow}@${ref} successfully (HTTP ${res.status}).`);
+  throw lastError || new Error("GitHub workflow_dispatch failed after retries.");
 }
 
 export default {
