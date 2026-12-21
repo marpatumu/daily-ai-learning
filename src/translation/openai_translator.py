@@ -147,9 +147,11 @@ def _build_prep_system_prompt(
         allowed_keys.append("review_questions")
 
     extra_rule = (
-        "严格只返回以上字段的 JSON 对象，不要生成导读（executive_brief）或复盘题（review_questions）。"
+        '严格只返回以上字段的 JSON 对象，不要生成导读（executive_brief）或复盘题（review_questions）。'
+        '注意：title_zh 必须翻译为简体中文，不得原样保留英文标题。'
+        '示例：{"title_zh": "构建持久化、事件驱动的智能体", "category": "engineering", "article_glossary": {"Durable Execution": "持久化执行（Durable Execution）"}}'
         if (not include_brief and not include_review)
-        else f"严格只返回以下字段的 JSON 对象：{', '.join(allowed_keys)}。"
+        else f"严格只返回以下字段的 JSON 对象：{', '.join(allowed_keys)}。注意：title_zh 必须翻译为简体中文。"
     )
     return "你是资深 AI 技术编译专家。请通读文章并输出 JSON：\n" + "\n".join(fields) + "\n" + extra_rule
 
@@ -395,7 +397,28 @@ def translate_article_with_openai(
     raw_cat = str(
         prep.get("category") or (source_doc.get("editorial") or {}).get("category") or "frontier"
     ).strip().lower()
-    dst["meta"]["title_zh"] = (prep.get("title_zh") or meta["title"]).strip()
+    raw_title_zh = str(prep.get("title_zh") or "").strip()
+    if (not raw_title_zh or raw_title_zh.lower() == (meta["title"] or "").strip().lower() or not re.search(r"[\u4e00-\u9fff]", raw_title_zh)) and re.search(r"[A-Za-z]{3,}", meta["title"] or ""):
+        try:
+            t_res = _openai_json(
+                [
+                    {
+                        "role": "system",
+                        "content": '请将给定英文技术文章标题精准翻译为简体中文标题，返回严格 JSON：{"title_zh": "..."}',
+                    },
+                    {"role": "user", "content": json.dumps({"title": meta["title"], "glossary": merged_glossary}, ensure_ascii=False)},
+                ],
+                model=mdl,
+                api_key=key,
+                base_url=endpoint,
+                temperature=0.1,
+            )
+            cand_t = str(t_res.get("title_zh") or "").strip()
+            if cand_t and re.search(r"[\u4e00-\u9fff]", cand_t):
+                raw_title_zh = cand_t
+        except Exception:
+            pass
+    dst["meta"]["title_zh"] = raw_title_zh or meta["title"]
     dst["meta"]["category"] = raw_cat if raw_cat in VALID_CATEGORIES else "frontier"
     dst["executive_brief"] = (prep.get("executive_brief") or {}) if include_brief else {}
     dst["review_questions"] = (prep.get("review_questions") or []) if include_review else []
