@@ -56,6 +56,7 @@ def _openai_json(
         "model": model,
         "messages": messages,
         "temperature": temperature,
+        "max_tokens": 8192,
         "response_format": {"type": "json_object"},
     }
     body_bytes = json.dumps(payload).encode("utf-8")

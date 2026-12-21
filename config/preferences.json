@@ -12,7 +12,7 @@
   },
   "translation": {
     "mode": "zh_with_first_term_en",
-    "chunk_max_chars": 4500,
+    "chunk_max_chars": 3600,
     "semantic_review": true
   },
   "layout": {
