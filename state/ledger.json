@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "exported_at": "2026-12-21T08:52:11+00:00",
+  "exported_at": "2026-12-22T04:08:45+00:00",
   "seen_articles": [
     {
       "tweet_id": "2133821323004760171",
@@ -15,6 +15,20 @@
       "edition_id": "2026-12-21",
       "published_at": "Fri Dec 18 07:07:02 +0000 2026",
       "seen_at": "2026-12-21T08:51:03+00:00"
+    },
+    {
+      "tweet_id": "2134928609123111301",
+      "article_id": "",
+      "canonical_url": "https://x.com/i/status/2134928609123111301",
+      "content_hash": "9168d8989221592ce8de408a114c08551fa450954079be4959613658b8137825",
+      "title": "给 AI Agent 做长期记忆，可能一个 SQLite 数据库就够了",
+      "author_handle": "meow2149",
+      "category": "engineering",
+      "score": 80.0,
+      "status": "delivered",
+      "edition_id": "2026-12-22",
+      "published_at": "Mon Dec 21 08:27:00 +0000 2026",
+      "seen_at": "2026-12-22T04:08:45+00:00"
     }
   ],
   "deliveries": [
@@ -39,6 +53,28 @@
       "file_key": "",
       "error": "",
       "updated_at": "2026-12-21T08:51:03+00:00"
+    },
+    {
+      "edition_id": "2026-12-22",
+      "part": "card",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-22-card",
+      "status": "sent",
+      "message_id": "om_x100b7dab327534a4b04f61ea7699c13",
+      "file_key": "",
+      "error": "",
+      "updated_at": "2026-12-22T04:08:44+00:00"
+    },
+    {
+      "edition_id": "2026-12-22",
+      "part": "pdf",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-22-pdf",
+      "status": "sent",
+      "message_id": "om_x100b7dab3200dcb8b4c25141061939e",
+      "file_key": "file_v3_0018k_1c3c5bd2-8069-4381-b9e5-2043066243bg",
+      "error": "",
+      "updated_at": "2026-12-22T04:08:45+00:00"
     }
   ]
 }
