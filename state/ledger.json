@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "exported_at": "2026-12-22T04:08:45+00:00",
+  "exported_at": "2026-12-23T03:39:46+00:00",
   "seen_articles": [
     {
       "tweet_id": "2133821323004760171",
@@ -29,6 +29,20 @@
       "edition_id": "2026-12-22",
       "published_at": "Mon Dec 21 08:27:00 +0000 2026",
       "seen_at": "2026-12-22T04:08:45+00:00"
+    },
+    {
+      "tweet_id": "2135489243652686265",
+      "article_id": "2135484793072586752",
+      "canonical_url": "https://x.com/i/status/2135489243652686265",
+      "content_hash": "5df700cb306a00161332d5b24c91eeb9efb8f07879e15214438addeb5d69cc51",
+      "title": "常驻型 AI 智能体如何运转：斯坦福 CS146S 完整讲稿实录",
+      "author_handle": "dotey",
+      "category": "engineering",
+      "score": 86.0,
+      "status": "delivered",
+      "edition_id": "2026-12-23",
+      "published_at": "Tue Dec 22 21:34:45 +0000 2026",
+      "seen_at": "2026-12-23T03:39:46+00:00"
     }
   ],
   "deliveries": [
@@ -75,6 +89,28 @@
       "file_key": "file_v3_0018k_1c3c5bd2-8069-4381-b9e5-2043066243bg",
       "error": "",
       "updated_at": "2026-12-22T04:08:45+00:00"
+    },
+    {
+      "edition_id": "2026-12-23",
+      "part": "card",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-23-card",
+      "status": "sent",
+      "message_id": "om_x100b7d8066c55ca0b04aab9e23736b4",
+      "file_key": "",
+      "error": "",
+      "updated_at": "2026-12-23T03:39:45+00:00"
+    },
+    {
+      "edition_id": "2026-12-23",
+      "part": "pdf",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-23-pdf",
+      "status": "sent",
+      "message_id": "om_x100b7d8066d390b4b137958858c0b7f",
+      "file_key": "file_v3_0018l_cb80cbdc-720b-4334-84ec-017715cdec2g",
+      "error": "",
+      "updated_at": "2026-12-23T03:39:46+00:00"
     }
   ]
 }
