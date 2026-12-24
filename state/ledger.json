@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "exported_at": "2026-12-23T03:39:46+00:00",
+  "exported_at": "2026-12-24T03:41:34+00:00",
   "seen_articles": [
     {
       "tweet_id": "2133821323004760171",
@@ -43,6 +43,20 @@
       "edition_id": "2026-12-23",
       "published_at": "Tue Dec 22 21:34:45 +0000 2026",
       "seen_at": "2026-12-23T03:39:46+00:00"
+    },
+    {
+      "tweet_id": "2135847190467641383",
+      "article_id": "",
+      "canonical_url": "https://www.anthropic.com/research/tools-for-a-golden-library",
+      "content_hash": "52212b9a8c763d4f4d5cf864e9fcfe685c4c6fd63af8a24aef0afbc3c55580ae",
+      "title": "Tools for building a golden library for all of mathematics \\ Anthropic",
+      "author_handle": "AnthropicAI",
+      "category": "theory",
+      "score": 86.0,
+      "status": "delivered",
+      "edition_id": "2026-12-24",
+      "published_at": "Wed Dec 23 21:17:06 +0000 2026",
+      "seen_at": "2026-12-24T03:41:33+00:00"
     }
   ],
   "deliveries": [
@@ -111,6 +125,28 @@
       "file_key": "file_v3_0018l_cb80cbdc-720b-4334-84ec-017715cdec2g",
       "error": "",
       "updated_at": "2026-12-23T03:39:46+00:00"
+    },
+    {
+      "edition_id": "2026-12-24",
+      "part": "card",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-24-card",
+      "status": "sent",
+      "message_id": "om_x100b7dfd0809e0a8ded776a7e9086f9",
+      "file_key": "",
+      "error": "",
+      "updated_at": "2026-12-24T03:41:32+00:00"
+    },
+    {
+      "edition_id": "2026-12-24",
+      "part": "pdf",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-24-pdf",
+      "status": "sent",
+      "message_id": "om_x100b7dfd0815d8b4c1878a45d20ef91",
+      "file_key": "file_v3_0018m_9ee6395f-6204-48f7-ab46-85d983e26cdg",
+      "error": "",
+      "updated_at": "2026-12-24T03:41:33+00:00"
     }
   ]
 }
