@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "exported_at": "2026-12-24T03:41:34+00:00",
+  "exported_at": "2026-12-25T03:22:16+00:00",
   "seen_articles": [
     {
       "tweet_id": "2133821323004760171",
@@ -57,6 +57,20 @@
       "edition_id": "2026-12-24",
       "published_at": "Wed Dec 23 21:17:06 +0000 2026",
       "seen_at": "2026-12-24T03:41:33+00:00"
+    },
+    {
+      "tweet_id": "2135124526451294633",
+      "article_id": "2135103350169296896",
+      "canonical_url": "https://x.com/i/status/2135124526451294633",
+      "content_hash": "2b5bad6095d30646a3144c49f14d8c5259528bfc91fc26ca269b3f99129b0ba1",
+      "title": "Claude Opus 5.6: The Full Breakdown (Motion Design, Benchmarks, Effort, Costs, Safeguards)",
+      "author_handle": "seeconvm",
+      "category": "frontier",
+      "score": 82.0,
+      "status": "delivered",
+      "edition_id": "2026-12-25",
+      "published_at": "Mon Dec 21 21:25:30 +0000 2026",
+      "seen_at": "2026-12-25T03:22:15+00:00"
     }
   ],
   "deliveries": [
@@ -147,6 +161,28 @@
       "file_key": "file_v3_0018m_9ee6395f-6204-48f7-ab46-85d983e26cdg",
       "error": "",
       "updated_at": "2026-12-24T03:41:33+00:00"
+    },
+    {
+      "edition_id": "2026-12-25",
+      "part": "card",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-25-card",
+      "status": "sent",
+      "message_id": "om_x100b7dea58967480b03f80ad7d05029",
+      "file_key": "",
+      "error": "",
+      "updated_at": "2026-12-25T03:22:14+00:00"
+    },
+    {
+      "edition_id": "2026-12-25",
+      "part": "pdf",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-25-pdf",
+      "status": "sent",
+      "message_id": "om_x100b7dea58b9d488b1f160b6ea1f654",
+      "file_key": "file_v3_0018n_2399f690-16a7-4c3a-a0fa-0e2594165afg",
+      "error": "",
+      "updated_at": "2026-12-25T03:22:15+00:00"
     }
   ]
 }
