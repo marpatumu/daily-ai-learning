@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "exported_at": "2026-12-25T03:22:16+00:00",
+  "exported_at": "2026-12-26T03:19:57+00:00",
   "seen_articles": [
     {
       "tweet_id": "2133821323004760171",
@@ -71,6 +71,20 @@
       "edition_id": "2026-12-25",
       "published_at": "Mon Dec 21 21:25:30 +0000 2026",
       "seen_at": "2026-12-25T03:22:15+00:00"
+    },
+    {
+      "tweet_id": "2135958034560291222",
+      "article_id": "2135738238363181056",
+      "canonical_url": "https://x.com/i/status/2135958034560291222",
+      "content_hash": "6fdb6d4d93f3342044f8be7650d3f91ed2cec26a0de251b7d21ccf8421c71746",
+      "title": "面向人类注意力的 Harness 工程：拆解 MiniMax Bunny 的核心机制",
+      "author_handle": "Shijie_MiniMax",
+      "category": "engineering",
+      "score": 92.0,
+      "status": "delivered",
+      "edition_id": "2026-12-26",
+      "published_at": "Thu Dec 24 04:37:34 +0000 2026",
+      "seen_at": "2026-12-26T03:19:56+00:00"
     }
   ],
   "deliveries": [
@@ -183,6 +197,28 @@
       "file_key": "file_v3_0018n_2399f690-16a7-4c3a-a0fa-0e2594165afg",
       "error": "",
       "updated_at": "2026-12-25T03:22:15+00:00"
+    },
+    {
+      "edition_id": "2026-12-26",
+      "part": "card",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-26-card",
+      "status": "sent",
+      "message_id": "om_x100b7dc76b7f34a4b3fecec57469559",
+      "file_key": "",
+      "error": "",
+      "updated_at": "2026-12-26T03:19:55+00:00"
+    },
+    {
+      "edition_id": "2026-12-26",
+      "part": "pdf",
+      "channel": "feishu",
+      "idempotency_key": "dai-2026-12-26-pdf",
+      "status": "sent",
+      "message_id": "om_x100b7dc76b0420a0b2d82e7ed756918",
+      "file_key": "file_v3_0018o_ef37dd94-e4ee-4b45-bc2c-4851fa19daeg",
+      "error": "",
+      "updated_at": "2026-12-26T03:19:56+00:00"
     }
   ]
 }
